@@ -34,10 +34,14 @@ A Play client opens `GET /play?placeId&session&client` and says nothing more. A 
 
 | | |
 |---|---|
-| `GET /tree` | the full tree: `{ name, epoch, version, roots, writeback, nodes: Node[] }` |
+| `GET /tree?fresh` | the full tree: `{ name, epoch, version, roots, autosave, writeback, built, nodes: Node[] }`. `fresh=1` regenerates first: this Studio just changed files. In a copy, `built` lists the model files that it holds as it was built, so there is nothing to compare; `autosave` is empty for a place, and the nodes of those folders are left out. |
 | `GET /changes?epoch&since` | the changes after `since`, merged: `{ full: false, version, upserts: Node[], removes: path[] }`. If the epoch changed, or `since` is older than the 300 kept deltas, it returns `{ full: true }`: read `/tree` again. |
 | `GET /model?file` | a model file of the project, base64 |
-| `POST /save?upload&mode&base&path&part&last` | a synced `.rbxm` model from Studio, base64, in parts under 1 MB -> `{ ok: true, action, modelHash, file, replaced? }` or `{ ok: false, error }`. `mode=edit`: an edit; saved over the file, which is backed up first if it is not `base` (the file hash Studio's version came from). `mode=connect`: compared with the version Studio and the file last agreed on (per place); `action` is `load` (only the file changed: load it), `saved` (Studio's version saved; `replaced` names the backup when the file changed too), or `none`. `mode=loaded`: Studio loaded the file whose hash is `base`; its serialization is recorded (`action: recorded`). |
+| `POST /save?upload&mode&base&undo&path&part&last` | a synced `.rbxm` model from Studio, base64, in parts under 1 MB -> `{ ok: true, action, modelHash, file, replaced? }` or `{ ok: false, error }`. `mode=edit`: an edit; saved over the file, which is backed up first if it is not `base` (the file hash Studio's version came from). `mode=connect`: compared with the version Studio and the file last agreed on (per place); `action` is `load` (only the file changed: load it), `saved` (Studio's version saved; `replaced` names the backup when the file changed too), or `none`. `mode=loaded`: Studio loaded the file whose hash is `base`; its serialization is recorded (`action: recorded`). `undo`: the hash of an earlier version of the file that Studio holds again; the daemon writes those bytes if it still has them. |
+| `POST /pull?mode=new&upload&undo&path&part&last` | a new item of an autosave folder -> `{ ok, file, modelHash, version }`. Copies only, as are the next three. |
+| `POST /folder?path` | a new folder on disk -> `{ ok, version }` |
+| `POST /move?path&to` | an item or a folder renamed or moved -> `{ ok, file, folder, version }` |
+| `POST /remove?path` | an item or a folder deleted; its files go to backups -> `{ ok, version }` |
 | `POST /backup` | `{ items: { path, source? , rbxm? }[] }` -> `{ dir }`: the Studio side of what a full sync replaces |
 | `POST /pull?upload&id&path&file&part&last` | a serialized instance, base64, in parts under 1 MB. The last part (`last=1`) saves it -> `{ ok, file }`. `?id&error=` reports a failed pull command. |
 | `POST /content/begin`, `/content/file/<Service>/<Name>.rbxm?part`, `/content/commit` | the bake receiver (`content` in studio-sync.json) |
@@ -47,6 +51,8 @@ A Play client opens `GET /play?placeId&session&client` and says nothing more. A 
 | `POST /command/result?id&error` | the result of a command |
 | `GET /plugin/sync.luau` | the plugin module, for `loadstring` |
 | `GET /tools/<file>.luau` | a file under `tools/` of the project |
+
+In the answers above, `version` is the project's version when the file changed. A delta up to that version is older than the change, so the plugin skips what it says about those paths.
 
 `Node`: `{ path: string[], className, kind, ro?, source?, sourceHash?, runContext?, properties?, attributes?, model?, modelHash?, error?, hash }`.
 
@@ -58,7 +64,8 @@ A Play client opens `GET /play?placeId&session&client` and says nothing more. A 
 |---|---|
 | `GET /status` | every project, its clients, and its errors |
 | `POST /resync?dir` | every client does a full sync: a new epoch and version, so its next `GET /changes` answers `{ full: true }` |
-| `GET /wait?dir&timeout` | asks each live client to save its model edits (`flush`), regenerates now, then waits until every live client acknowledges the current version (with no client and none fetching `/tree` in the last 60 s, it answers `no-studio` after 3 s), then asks each to `verify`, and once more after a full sync: `{ ok, reason?: "no-studio" \| "timeout", version, error, clients, saved, plays }`. `saved`: the model files saved from Studio since the last `wait`. `plays`: `{ who, version, stale }[]`. |
+| `GET /flush?dir` | asks each live client to save now, and answers when they did (`close` calls it) |
+| `GET /wait?dir&timeout` | asks each live client to save its model edits (`flush`), regenerates now, then waits until every live client acknowledges the current version (with no client and none fetching `/tree` in the last 60 s, it answers `no-studio` after 3 s), then asks each to `verify`, and once more after a full sync: `{ ok, reason?: "no-studio" \| "timeout", version, error, clients, saved, moved, plays }`. `saved`: the model files saved from Studio since the last `wait`. `moved`: what a copy renamed, moved or deleted since then. `plays`: `{ who, version, stale }[]`. |
 | `POST /pull/request?dir&path&file&from` | queues a pull command for a Studio of the project and waits (60 s) for the result |
 | `POST /snapshot/request?dir&from` | queues a snapshot command for a Studio of the project and waits (600 s) |
 

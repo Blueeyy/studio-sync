@@ -268,6 +268,7 @@ fn end_to_end() {
 	pull_saves_rbxm(&mut h);
 	model_saves(&mut h);
 	new_copy_keeps_model_files(&mut h);
+	autosave_folders(&mut h);
 	snapshot_replaces_dir(&mut h);
 	build_layers_service_settings(&h);
 	commands_go_where_from_says(&mut h);
@@ -920,6 +921,106 @@ fn new_copy_keeps_model_files(h: &mut Harness) {
 	});
 	assert_eq!(r["action"], "load", "{r}");
 	assert_eq!(h.read(file), before, "the file stays");
+}
+
+// What a copy makes, renames, moves and deletes in an autosave folder. A place does not even sync it.
+fn autosave_folders(h: &mut Harness) {
+	let (config, project) = (h.read("studio-sync.json"), h.read("default.project.json"));
+	fs::create_dir_all(h.project.join("items/Balls")).unwrap();
+	fs::write(h.project.join("items/Balls/Red.rbxm"), "red as made").unwrap();
+	let mut tree: Value = serde_json::from_str(&project).unwrap();
+	tree["tree"]["Workspace"] = json!({ "Items": { "$path": "items" } });
+	h.write("default.project.json", &tree.to_string());
+	let mut autosave: Value = serde_json::from_str(&config).unwrap();
+	autosave["roots"] = json!([["ReplicatedStorage", "shared"], ["ServerScriptService", "server"]]);
+	autosave["autosave"] = json!([["Workspace", "Items"]]);
+	h.write("studio-sync.json", &autosave.to_string());
+
+	let session = "a0705a7e";
+	let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+	let mut registry = h.registry();
+	registry["sessions"][session] =
+		json!({ "dir": h.project, "file": h.tmp.join("copy.rbxl"), "createdAt": "2026-01-01T00:00:00.000Z", "builtAt": now + 60_000 });
+	h.set_registry(&registry);
+	let base = h.base.clone();
+	let as_copy = |route: &str| format!("{base}{route}{}placeId=0&client=auto&plugin=test&session={session}", sep(route));
+	let has = |tree: &Value, name: &str| tree["nodes"].as_array().unwrap().iter().any(|n| joined(&n["path"]) == name);
+	let tree: Value = until(|| {
+		let (status, body) = h.raw_get(&as_copy("/tree?fresh=1"));
+		let tree: Value = (status == 200).then(|| serde_json::from_str(&body).unwrap())?;
+		has(&tree, "Workspace.Items.Balls.Red").then_some(tree)
+	});
+	assert_eq!(tree["autosave"], json!([["Workspace", "Items"]]));
+	let built: Vec<&str> = tree["built"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+	assert!(built.iter().any(|f| f.replace('\\', "/") == "items/Balls/Red.rbxm"), "a fresh copy has nothing to compare: {built:?}");
+	let place = h.get("/tree");
+	assert_eq!(place["autosave"], json!([]));
+	assert!(!has(&place, "Workspace.Items"), "only copies sync an autosave folder");
+
+	let path = |names: &[&str]| encode(&json!([&["Workspace", "Items"], names].concat()).to_string());
+	let post = |h: &Harness, route: String, body: &str| -> Value {
+		let (_, text) = h.raw_post(&as_copy(&route), body);
+		serde_json::from_str(&text).unwrap_or_else(|_| panic!("{route}: {text}"))
+	};
+	let new = |h: &Harness, names: &[&str], undo: &str, text: &str| {
+		post(h, format!("/pull?mode=new&upload={}&last=1&undo={undo}&path={}", names.join("-"), path(names)), &BASE64.encode(text))
+	};
+	let r = new(h, &["Balls", "Blue"], "", "blue");
+	assert!(r["ok"] == true && r["version"].is_u64(), "{r}");
+	assert_eq!(h.read("items/Balls/Blue.rbxm"), "blue");
+	assert_eq!(new(h, &["Balls", "blue"], "", "x")["ok"], false, "names that differ in case are one file");
+	assert_eq!(new(h, &["Balls", "a/b"], "", "x")["ok"], false);
+
+	// a rename right after, before the tree has the new file, then an edit under the new name
+	let r = post(h, format!("/move?path={}&to={}", path(&["Balls", "Blue"]), path(&["Balls", "Navy"])), "");
+	assert_eq!(r["ok"], true, "{r}");
+	assert!(h.read("items/Balls/Navy.rbxm") == "blue" && !h.exists("items/Balls/Blue.rbxm"));
+	let r = post(
+		h,
+		format!("/save?upload=n&mode=edit&base={}&last=1&path={}", r["modelHash"].as_str().unwrap_or(""), path(&["Balls", "Navy"])),
+		&BASE64.encode("navy"),
+	);
+	assert_eq!(r["action"], "saved", "{r}");
+	assert_eq!(h.read("items/Balls/Navy.rbxm"), "navy");
+	assert_eq!(post(h, format!("/move?path={}&to={}", path(&["Balls", "Navy"]), path(&["Balls", "Red"])), "")["ok"], false, "taken");
+
+	// deleted, then back by an undo: the same bytes, though Studio serializes it another way
+	let original = hex_sha("red as made");
+	assert_eq!(post(h, format!("/remove?path={}", path(&["Balls", "Red"])), "")["ok"], true);
+	assert!(!h.exists("items/Balls/Red.rbxm"));
+	assert_eq!(new(h, &["Balls", "Red"], &original, "red as Studio writes it")["ok"], true);
+	assert_eq!(h.read("items/Balls/Red.rbxm"), "red as made");
+
+	// folders: made, filled, renamed with what is in them, and an empty one stays for git
+	assert_eq!(post(h, format!("/folder?path={}", path(&["Old"])), "")["ok"], true);
+	assert!(h.exists("items/Old/init.meta.json"));
+	assert_eq!(post(h, format!("/move?path={}&to={}", path(&["Balls", "Red"]), path(&["Old", "Red"])), "")["ok"], true);
+	assert!(h.exists("items/Old/Red.rbxm") && !h.exists("items/Old/init.meta.json"));
+	let r = post(h, format!("/move?path={}&to={}", path(&["Old"]), path(&["Classic"])), "");
+	assert_eq!(r["folder"], true, "{r}");
+	assert_eq!(post(h, format!("/remove?path={}", path(&["Classic", "Red"])), "")["ok"], true, "its files are known at the new path");
+	assert!(h.exists("items/Classic/init.meta.json"));
+	assert_eq!(post(h, format!("/remove?path={}", path(&["Classic"])), "")["ok"], true);
+	assert!(!h.exists("items/Classic"));
+
+	// never the folder itself, nothing outside it, and not from a place
+	let outside = encode(r#"["ReplicatedStorage","shared","Tree"]"#);
+	assert_eq!(post(h, format!("/remove?path={}", path(&[])), "")["ok"], false);
+	assert_eq!(post(h, format!("/remove?path={outside}"), "")["ok"], false);
+	assert!(h.exists("items") && h.exists("src/shared/Tree.rbxm"));
+	let (status, _) = h.raw_post(&format!("{base}/remove?placeId={PLACE}&client=x&plugin=test&path={}", path(&["Balls", "Navy"])), "");
+	assert_eq!(status, 400);
+	assert!(h.exists("items/Balls/Navy.rbxm"));
+
+	h.write("studio-sync.json", &config);
+	h.write("default.project.json", &project);
+	fs::remove_dir_all(h.project.join("items")).unwrap();
+	until(|| (h.get("/tree")["roots"].as_array().unwrap().len() == h.tree["roots"].as_array().unwrap().len()).then_some(()));
+	h.studio().next(&["version"]);
+}
+
+fn hex_sha(text: &str) -> String {
+	Sha1::digest(text)[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn commands_go_where_from_says(h: &mut Harness) {

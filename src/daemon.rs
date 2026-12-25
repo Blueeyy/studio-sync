@@ -269,6 +269,7 @@ impl Daemon {
 					"roots": st.roots.iter().map(|r| r.join(".")).collect::<Vec<_>>(),
 					"readOnly": st.read_only.iter().map(|r| r.join(".")).collect::<Vec<_>>(),
 					"writeback": st.config.writeback,
+					"autosave": st.config.autosave.iter().map(|r| r.join(".")).collect::<Vec<_>>(),
 					"error": st.error,
 					"clients": st.clients.values().map(Client::view).collect::<Vec<_>>(),
 					"connecting": st.connecting(),
@@ -495,6 +496,11 @@ async fn get(daemon: Arc<Daemon>, route: &str, q: Query) -> Handled {
 	match route {
 		"/status" => return Ok(Reply::json(200, &daemon.status())),
 		"/plugin/sync.luau" => return Ok(Reply::text(200, crate::install::SYNC_SOURCE)),
+		"/flush" => {
+			let project = daemon.by_dir(q.get("dir"))?;
+			project.flush_models(tokio::time::Instant::now() + PULL_TIMEOUT).await;
+			return Ok(Reply::ok());
+		}
 		"/wait" => {
 			let project = daemon.by_dir(q.get("dir"))?;
 			let timeout = Duration::from_secs(q.number("timeout").unwrap_or(30));
@@ -526,11 +532,17 @@ async fn get(daemon: Arc<Daemon>, route: &str, q: Query) -> Handled {
 	match route {
 		"/project" => Ok(Reply::json(200, &project.info())),
 		// the whole tree is megabytes of JSON for a big project: off the async threads
-		"/tree" => blocking(move || Ok(Reply::json(200, &project.tree()))).await,
+		"/tree" => {
+			if q.get("fresh") == Some("1") {
+				project.regenerate_now().await; // this Studio just changed files
+			}
+			let copy = q.some("session").map(|id| (id.to_string(), lock(&daemon.sessions).get(id).map_or(0, |s| s.built_at)));
+			blocking(move || Ok(Reply::json(200, &project.tree(copy.as_ref().map(|(id, at)| (id.as_str(), *at)))))).await
+		}
 		"/changes" => {
 			// no `since` is newer than any version: a full sync
 			let since = q.number("since").unwrap_or(u64::MAX);
-			Ok(Reply::json(200, &project.changes(q.get("epoch").unwrap_or_default(), since)))
+			Ok(Reply::json(200, &project.changes(q.get("epoch").unwrap_or_default(), since, q.some("session").is_some())))
 		}
 		"/snapshot/plan" => {
 			let config = project.state().config.clone();
@@ -607,21 +619,57 @@ async fn post(daemon: Arc<Daemon>, route: &str, q: Query, body: Bytes) -> Handle
 			project.ready().await.map_err(|e| reject(503, e))?;
 			let path = q.path("path")?;
 			let file = q.some("file").map(str::to_string);
+			let new = q.get("mode") == Some("new");
+			let undo = q.some("undo").map(str::to_string);
+			let copy = q.some("session").map(|id| format!("copy-{id}"));
 			let saved = blocking(move || {
 				let data = BASE64.decode(data.trim()).map_err(|e| reject(400, e.to_string()))?;
+				if new {
+					let copy = copy.ok_or_else(|| reject(400, "only a copy saves by itself"))?;
+					let result = Writer::new(&project.dir, &project.name, &mut project.state()).save_new(&path, undo.as_deref(), &data);
+					record_autosave(&project.name, &copy, "new", &path, &result);
+					return Ok(result?);
+				}
 				let rel = {
 					let mut st = project.state();
 					Writer::new(&project.dir, &project.name, &mut st).save_pulled(&path, file.as_deref(), &data)
 				};
-				Ok(rel?)
+				Ok(json!({ "ok": true, "file": rel? }))
 			})
 			.await;
-			let result = match saved {
-				Ok(file) => json!({ "ok": true, "file": file }),
-				Err(e) => json!({ "ok": false, "error": e.message }),
-			};
+			let result = saved.unwrap_or_else(|e| json!({ "ok": false, "error": e.message }));
 			daemon.settle(&id, result.clone());
 			Ok(command_reply(result))
+		}
+		"/folder" | "/move" | "/remove" => {
+			// an item or a folder of an autosave folder, made, renamed, moved or deleted in a copy
+			let copy = q.some("session").map(|id| format!("copy-{id}")).ok_or_else(|| reject(400, "only a copy saves by itself"))?;
+			project.ready().await.map_err(|e| reject(503, e))?;
+			let (path, to) = (q.path("path")?, q.path("to")?);
+			let action = match route {
+				"/folder" => "made",
+				"/move" => "moved",
+				_ => "deleted",
+			};
+			let changed = project.clone();
+			let result = blocking(move || {
+				let result = {
+					let mut st = project.state();
+					let mut writer = Writer::new(&project.dir, &project.name, &mut st);
+					match action {
+						"made" => writer.new_folder(&path),
+						"moved" => writer.move_synced(&path, &to),
+						_ => writer.remove_synced(&path),
+					}
+				};
+				record_autosave(&project.name, &copy, action, &path, &result);
+				Ok(result.unwrap_or_else(|e| json!({ "ok": false, "error": e.0 })))
+			})
+			.await?;
+			if result["folder"] == true {
+				changed.regenerate_now().await; // where the files in it are now
+			}
+			Ok(Reply::json(200, &result))
 		}
 		"/save" => {
 			// a model edited in Studio: the serialized instance, base64, in parts of under 1 MB
@@ -637,6 +685,7 @@ async fn post(daemon: Arc<Daemon>, route: &str, q: Query, body: Bytes) -> Handle
 			project.ready().await.map_err(|e| reject(503, e))?;
 			let path = q.path("path")?;
 			let base = q.get("base").unwrap_or_default().to_string();
+			let undo = q.some("undo").map(str::to_string);
 			let mode = q.get("mode").unwrap_or("edit").to_string();
 			let place = match q.some("session") {
 				Some(session) => format!("copy-{session}"),
@@ -647,7 +696,7 @@ async fn post(daemon: Arc<Daemon>, route: &str, q: Query, body: Bytes) -> Handle
 				let data = BASE64.decode(data.trim()).map_err(|e| reject(400, e.to_string()))?;
 				let result = {
 					let mut st = project.state();
-					Writer::new(&project.dir, &project.name, &mut st).save_model(&path, &place, &mode, &base, &data, &sessions)
+					Writer::new(&project.dir, &project.name, &mut st).save_model(&path, &place, &mode, (&base, undo.as_deref()), &data, &sessions)
 				};
 				let action = result.as_ref().map_or("failed", |r| r["action"].as_str().unwrap_or("?"));
 				if !["none", "recorded"].contains(&action) {
@@ -693,6 +742,13 @@ async fn post(daemon: Arc<Daemon>, route: &str, q: Query, body: Bytes) -> Handle
 		}
 		_ => Err(reject(404, "unknown")),
 	}
+}
+
+fn record_autosave(project: &str, place: &str, action: &str, path: &[String], result: &Result<Value, Error>) {
+	events::record(
+		"model",
+		json!({ "project": project, "place": place, "mode": "autosave", "path": path.join("."), "action": if result.is_ok() { action } else { "failed" }, "file": result.as_ref().ok().map(|r| r["file"].clone()), "error": result.as_ref().err().map(|e| e.0.clone()) }),
+	);
 }
 
 fn command_reply(result: Value) -> Reply {

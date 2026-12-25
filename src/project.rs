@@ -12,6 +12,7 @@ use crate::paths::{VERSION, staging_root};
 use crate::tree::{self, Generated, Node, Nodes, PACKAGE_DIRS, Place, Reuse};
 use crate::util::sha;
 use crate::watch::{Change, Watch};
+use crate::writeback::Writer;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -109,6 +110,7 @@ pub struct Info {
 	epoch: String,
 	version: u64,
 	roots: Vec<Vec<String>>,
+	autosave: Vec<Vec<String>>,
 	writeback: bool,
 }
 
@@ -116,6 +118,8 @@ pub struct Info {
 pub struct Tree {
 	#[serde(flatten)]
 	info: Info,
+	// the model files that a copy holds as it was built: nothing to compare
+	built: Vec<String>,
 	nodes: Vec<Arc<Node>>,
 }
 
@@ -177,9 +181,12 @@ pub struct State {
 	changes: VecDeque<Delta>,
 	pub nodes: Nodes,
 	pub places: BTreeMap<String, Place>,
+	// model files that a copy changed or deleted, by hash: an undo in Studio puts the same bytes back
+	pub originals: BTreeMap<String, Vec<u8>>,
 	// where files made since the last regenerate live (the sourcemap doesn't know them yet)
 	pub pending_places: BTreeMap<String, Place>,
 	pub roots: Vec<Vec<String>>,
+	place_roots: Vec<Vec<String>>,
 	pub read_only: Vec<Vec<String>>,
 	pub error: Option<String>,
 	pub clients: BTreeMap<String, Client>,
@@ -190,6 +197,8 @@ pub struct State {
 	verify: u64,
 	// model files saved from Studio since the last `wait`, which tells the caller
 	pub saved: BTreeSet<String>,
+	// model files and folders a copy renamed, moved or deleted since then, as the CLI prints them
+	pub moved: BTreeSet<String>,
 	pub plays: BTreeMap<String, Play>,
 	// when a Studio last fetched the tree: it is connecting until its socket opens
 	last_tree: Option<Instant>,
@@ -233,14 +242,20 @@ impl State {
 		self.last_used = Some(Instant::now());
 	}
 
-	fn info(&self, name: &str) -> Info {
+	fn info(&self, name: &str, copy: bool) -> Info {
 		Info {
 			name: name.to_string(),
 			epoch: self.epoch.clone(),
 			version: self.version,
-			roots: self.roots.clone(),
+			roots: if copy { self.roots.clone() } else { self.place_roots.clone() },
+			autosave: if copy { self.config.autosave.clone() } else { Vec::new() },
 			writeback: self.config.writeback,
 		}
+	}
+
+	// An autosave folder that is no root of its own syncs in copies only.
+	fn shown(&self, path: &[String], copy: bool) -> bool {
+		copy || self.place_roots.len() == self.roots.len() || self.place_roots.iter().any(|r| tree::starts_with(path, r))
 	}
 
 	fn covers_packages(&self) -> bool {
@@ -248,7 +263,7 @@ impl State {
 	}
 
 	fn apply(&mut self, generated: Generated, name: &str, started: Instant) {
-		let Generated { nodes, places, roots, read_only } = generated;
+		let Generated { nodes, places, roots, place_roots, read_only } = generated;
 		let upserts: Nodes = nodes
 			.iter()
 			.filter(|(k, n)| self.nodes.get(*k).is_none_or(|old| old.hash != n.hash))
@@ -261,6 +276,7 @@ impl State {
 		self.nodes = nodes;
 		self.places = places;
 		self.roots = roots;
+		self.place_roots = place_roots;
 		self.read_only = read_only;
 		self.error = None;
 		if upserts.is_empty() && removes.is_empty() && !roots_changed && self.version > 0 {
@@ -294,9 +310,9 @@ impl State {
 
 	// Every change after `since`, merged: the last word on each node wins. A full sync when the
 	// epoch changed (a restart, an idle drop) or `since` is older than the log.
-	fn delta_since(&self, name: &str, epoch: &str, since: u64) -> Changes {
+	fn delta_since(&self, name: &str, epoch: &str, since: u64, copy: bool) -> Changes {
 		if epoch != self.epoch || since > self.version || since < self.log_base {
-			return Changes { info: self.info(name), full: true, upserts: None, removes: None };
+			return Changes { info: self.info(name, copy), full: true, upserts: None, removes: None };
 		}
 		let mut upserts = Nodes::new();
 		let mut removes = BTreeMap::new();
@@ -311,10 +327,10 @@ impl State {
 			}
 		}
 		Changes {
-			info: self.info(name),
+			info: self.info(name, copy),
 			full: false,
-			upserts: Some(upserts.into_values().collect()),
-			removes: Some(removes.into_values().collect()),
+			upserts: Some(upserts.into_values().filter(|n| self.shown(&n.path, copy)).collect()),
+			removes: Some(removes.into_values().filter(|p| self.shown(p, copy)).collect()),
 		}
 	}
 }
@@ -553,17 +569,20 @@ impl Project {
 	}
 
 	pub fn info(&self) -> Info {
-		self.state().info(&self.name)
+		self.state().info(&self.name, false)
 	}
 
-	pub fn tree(&self) -> Tree {
+	// The tree for a place, or for a copy: its session and when its build started.
+	pub fn tree(&self, copy: Option<(&str, u64)>) -> Tree {
 		let mut st = self.state();
 		st.last_tree = Some(Instant::now());
-		Tree { info: st.info(&self.name), nodes: st.nodes.values().cloned().collect() }
+		let built = copy.map(|(id, at)| Writer::new(&self.dir, &self.name, &mut st).built(id, at)).unwrap_or_default();
+		let nodes = st.nodes.values().filter(|n| st.shown(&n.path, copy.is_some())).cloned().collect();
+		Tree { info: st.info(&self.name, copy.is_some()), built, nodes }
 	}
 
-	pub fn changes(&self, epoch: &str, since: u64) -> Changes {
-		self.state().delta_since(&self.name, epoch, since)
+	pub fn changes(&self, epoch: &str, since: u64, copy: bool) -> Changes {
+		self.state().delta_since(&self.name, epoch, since, copy)
 	}
 
 	// -- sockets ----------------------------------------------------------------
@@ -719,7 +738,7 @@ impl Project {
 
 	// Asks each Studio to save its model edits now and waits for the answers. An older plugin
 	// doesn't know the question.
-	async fn flush_models(&self, deadline: tokio::time::Instant) {
+	pub async fn flush_models(&self, deadline: tokio::time::Instant) {
 		let limit = deadline.min(tokio::time::Instant::now() + FLUSH_LIMIT);
 		let seq = {
 			let mut st = self.state();
@@ -813,13 +832,13 @@ impl Project {
 			Err(reason) => (false, Some(reason)),
 		};
 		let clients: Vec<Value> = st.clients.values().map(Client::view).collect();
-		let saved = if ok { std::mem::take(&mut st.saved) } else { BTreeSet::new() };
+		let (saved, moved) = if ok { (std::mem::take(&mut st.saved), std::mem::take(&mut st.moved)) } else { Default::default() };
 		let plays = st.plays_view();
 		events::record(
 			"wait",
-			json!({ "project": self.name, "ms": started.elapsed().as_millis() as u64, "ok": ok, "reason": reason, "version": st.version, "clients": clients, "saved": saved, "plays": plays, "checks": checks }),
+			json!({ "project": self.name, "ms": started.elapsed().as_millis() as u64, "ok": ok, "reason": reason, "version": st.version, "clients": clients, "saved": saved, "moved": moved, "plays": plays, "checks": checks }),
 		);
-		json!({ "ok": ok, "reason": reason, "clients": clients, "version": st.version, "error": st.error, "project": self.name, "saved": saved, "plays": plays })
+		json!({ "ok": ok, "reason": reason, "clients": clients, "version": st.version, "error": st.error, "project": self.name, "saved": saved, "moved": moved, "plays": plays })
 	}
 }
 

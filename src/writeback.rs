@@ -9,7 +9,7 @@ use crate::paths::{agreed_file, backup_root, normalize};
 use crate::project::State;
 use crate::registry::Session;
 use crate::tree::{Kind, Place, key_of, starts_with};
-use crate::util::{Error, Res, mkdirs, now_ms, read, read_json, rename, sha, stamp, write};
+use crate::util::{Error, Res, copy, mkdirs, now_ms, read, read_json, remove, rename, sha, slashes, stamp, write};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
@@ -100,8 +100,11 @@ impl<'a> Writer<'a> {
 		self.st.pending_places.get(&key).or_else(|| self.st.places.get(&key)).cloned()
 	}
 
+	// A model saved or moved since the last regenerate has no node yet.
 	fn kind(&self, path: &[String]) -> Option<Kind> {
-		self.st.nodes.get(&key_of(path)).map(|n| n.kind)
+		let key = key_of(path);
+		let pending = |p: &Place| if p.file.as_ref()?.extension()? == "rbxm" { Some(Kind::Model) } else { None };
+		self.st.pending_places.get(&key).and_then(pending).or_else(|| self.st.nodes.get(&key).map(|n| n.kind))
 	}
 
 	fn writable(&self, path: &[String]) -> Res<()> {
@@ -195,6 +198,146 @@ impl<'a> Writer<'a> {
 		Ok(rel)
 	}
 
+	// -- autosave: what a copy makes, renames, moves and deletes in the autosave folders --------
+
+	fn autosaves(&self, path: &[String]) -> Res<()> {
+		if !self.st.config.autosave.iter().any(|r| path.len() > r.len() && starts_with(path, r)) {
+			crate::bail!("{} is not in an autosave folder (studio-sync.json)", display(path));
+		}
+		self.writable(path)
+	}
+
+	// The model file or folder of a synced instance.
+	fn own_place(&self, path: &[String]) -> Res<Option<PathBuf>> {
+		let Some(place) = self.place(path) else { return Ok(None) };
+		let own = match self.kind(path) {
+			_ if place.pinned => crate::bail!("{} is named in the project file: change it there", display(path)),
+			Some(Kind::Model) => place.file,
+			None | Some(Kind::Dir) => place.dir,
+			Some(_) => None,
+		};
+		own.map(Some).ok_or_else(|| Error(format!("{} is not a model file or a folder on disk: change its file", display(path))))
+	}
+
+	// Git keeps no empty folder, and a build without it lacks the instance.
+	fn keep_folder(&self, dir: Option<&Path>) -> Res<()> {
+		let Some(dir) = dir else { return Ok(()) };
+		let full = self.abs(dir)?;
+		if fs::read_dir(&full).is_ok_and(|mut entries| entries.next().is_none()) {
+			write(&full.join("init.meta.json"), "{}\n")?;
+		}
+		Ok(())
+	}
+
+	// The file of keep_folder, once something else is in the folder.
+	fn drop_placeholder(&self, dir: &Path) -> Res<()> {
+		let full = self.abs(dir)?.join("init.meta.json");
+		if fs::read(&full).is_ok_and(|text| text == b"{}\n") { remove(&full) } else { Ok(()) }
+	}
+
+	// A folder for items, made in Studio.
+	pub fn new_folder(&mut self, path: &[String]) -> Res<Value> {
+		self.autosaves(path)?;
+		let (leaf, parent) = path.split_last().ok_or("an empty path")?;
+		check_name(leaf)?;
+		let parent = self.container_dir(parent)?;
+		self.check_free(&parent, leaf, None)?;
+		let dir = parent.join(leaf);
+		mkdirs(&self.abs(&dir)?)?;
+		self.keep_folder(Some(&dir))?;
+		self.drop_placeholder(&parent)?;
+		log!("[{}] <- Studio: made {}", self.name, dir.display());
+		self.st.pending_places.insert(key_of(path), Place { dir: Some(dir.clone()), ..Default::default() });
+		Ok(json!({ "ok": true, "file": dir, "version": self.st.version }))
+	}
+
+	// A new item. The answer is its file and the file's hash.
+	pub fn save_new(&mut self, path: &[String], undo: Option<&str>, data: &[u8]) -> Res<Value> {
+		self.autosaves(path)?;
+		let original = undo.and_then(|hash| self.st.originals.get(hash)).cloned();
+		let data = original.as_deref().unwrap_or(data);
+		let file = self.save_pulled(path, None, data)?;
+		self.drop_placeholder(file.parent().unwrap_or(&file))?;
+		self.st.pending_places.insert(key_of(path), Place { file: Some(file.clone()), ..Default::default() });
+		self.st.saved.insert(slashes(&file));
+		Ok(json!({ "ok": true, "file": file, "modelHash": sha(data), "version": self.st.version }))
+	}
+
+	// An item or a folder deleted in Studio. Its files go to backups.
+	pub fn remove_synced(&mut self, path: &[String]) -> Res<Value> {
+		self.autosaves(path)?;
+		if let Some(rel) = self.own_place(path)? {
+			let full = self.abs(&rel)?;
+			if full.exists() {
+				let saved = backup_dir(self.name, "removed").join(&rel);
+				mkdirs(saved.parent().unwrap_or(&saved))?;
+				copy(&full, &saved)?;
+				if full.is_file() {
+					let old = read(&full)?;
+					self.st.originals.insert(sha(&old), old);
+				}
+				remove(&full)?;
+				self.keep_folder(rel.parent())?;
+				log!("[{}] <- Studio: deleted {} (backed up as {})", self.name, rel.display(), saved.display());
+				self.st.saved.remove(&slashes(&rel));
+				self.st.moved.insert(format!("deleted: {}", slashes(&rel)));
+			}
+		}
+		let key = key_of(path);
+		let inside = format!("{key}\0");
+		self.st.pending_places.retain(|k, _| *k != key && !k.starts_with(&inside));
+		Ok(json!({ "ok": true, "version": self.st.version }))
+	}
+
+	// An item or a folder renamed or moved in Studio. `folder` in the answer: what is in it moved too.
+	pub fn move_synced(&mut self, from: &[String], to: &[String]) -> Res<Value> {
+		self.autosaves(from)?;
+		self.autosaves(to)?;
+		let Some(old) = self.own_place(from)? else { crate::bail!("{} is not on disk", display(from)) };
+		let (leaf, parent) = to.split_last().ok_or("an empty path")?;
+		check_name(leaf)?;
+		let folder = self.abs(&old)?.is_dir();
+		let dir = self.container_dir(parent)?;
+		if folder && dir.starts_with(&old) {
+			crate::bail!("{} can't go inside itself", display(from));
+		}
+		let new = match old.extension() {
+			Some(ext) if !folder => dir.join(format!("{leaf}.{}", ext.to_string_lossy())),
+			_ => dir.join(leaf),
+		};
+		self.check_free(&dir, leaf, Some(&old))?;
+		rename(&self.abs(&old)?, &self.abs(&new)?)?;
+		self.keep_folder(old.parent())?;
+		self.drop_placeholder(&dir)?;
+		log!("[{}] <- Studio: {} -> {}", self.name, old.display(), new.display());
+		self.st.pending_places.remove(&key_of(from));
+		let place = if folder {
+			Place { dir: Some(new.clone()), ..Default::default() }
+		} else {
+			Place { file: Some(new.clone()), ..Default::default() }
+		};
+		self.st.pending_places.insert(key_of(to), place);
+		if self.st.saved.remove(&slashes(&old)) {
+			self.st.saved.insert(slashes(&new));
+		}
+		self.st.moved.insert(format!("moved: {} -> {}", slashes(&old), slashes(&new)));
+		Ok(json!({ "ok": true, "file": new, "folder": folder, "version": self.st.version }))
+	}
+
+	// The model files that copy `session` holds as it was built: not changed since, and not saved from it.
+	pub fn built(&mut self, session: &str, built_at: u64) -> Vec<String> {
+		if built_at == 0 {
+			return Vec::new();
+		}
+		let known: Vec<String> =
+			self.agreed().0.get(&format!("copy-{session}")).map(|files| files.keys().cloned().collect()).unwrap_or_default();
+		let files = self.st.nodes.values().filter_map(|n| n.model.as_ref());
+		files
+			.filter(|f| !known.contains(&f.replace('\\', "/")) && modified_ms(&self.dir.join(f)).is_some_and(|at| at <= built_at))
+			.cloned()
+			.collect()
+	}
+
 	// Saves a model from Studio over its file, or says which side wins. `place` is the Studio's
 	// place (or copy); `mode` is what Studio is doing:
 	// - "connect": Studio's model as it is at a connect. Compared with the version both last
@@ -207,13 +350,14 @@ impl<'a> Writer<'a> {
 	// - "loaded": Studio just loaded the file whose hash is `base`. Nothing is written; its
 	//   serialization is recorded (it differs from the file: Studio gives the scripts inside new
 	//   ScriptGuids).
+	// `undo` is the hash of an earlier version of the file, when Studio holds that again: its bytes go back.
 	// Answers `{ ok, action, modelHash, replaced? }`; Studio keeps modelHash, the file's hash.
 	pub fn save_model(
 		&mut self,
 		path: &[String],
 		place: &str,
 		mode: &str,
-		base: &str,
+		(base, undo): (&str, Option<&str>),
 		data: &[u8],
 		sessions: &BTreeMap<String, Session>,
 	) -> Res<Value> {
@@ -229,12 +373,15 @@ impl<'a> Writer<'a> {
 		}
 		let full = self.abs(&file)?;
 		let old = read(&full)?;
+		let original = undo.and_then(|hash| self.st.originals.get(hash)).cloned();
+		let data = original.as_deref().unwrap_or(data);
 		let (on_disk, studio) = (sha(&old), sha(data));
 		let key = file.to_string_lossy().replace('\\', "/");
 		let last = self.agreed().0.get(place).and_then(|m| m.get(&key)).cloned();
 
-		let file_name = key.clone();
-		let answer = |action: &str, hash: &str| json!({ "ok": true, "action": action, "modelHash": hash, "file": file_name });
+		let (file_name, version) = (key.clone(), self.st.version);
+		let answer =
+			|action: &str, hash: &str| json!({ "ok": true, "action": action, "modelHash": hash, "file": file_name, "version": version });
 		if mode == "loaded" {
 			self.agree(place, key, [base.to_string(), studio], sessions)?;
 			return Ok(answer("recorded", base));
@@ -274,6 +421,9 @@ impl<'a> Writer<'a> {
 			replaced = Some(dir);
 		}
 		write(&full, data)?;
+		if place.starts_with("copy-") {
+			self.st.originals.entry(on_disk).or_insert(old);
+		}
 		log!("[{}] <- Studio: {} ({} bytes)", self.name, file.display(), data.len());
 		self.st.saved.insert(key.clone());
 		self.agree(place, key, [studio.clone(), studio.clone()], sessions)?;

@@ -10,6 +10,7 @@ use crate::registry::{Registry, Session};
 use crate::snapshot::{BuildOptions, build, run};
 use crate::util::{Error, Res, copy, iso_now, mkdirs, now_ms, random_hex, remove, stamp};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -288,6 +289,11 @@ pub fn close_copies(dir: &Path, which: Option<&str>) -> Res<Vec<String>> {
 		}];
 		lines.extend(clean_closed()?);
 		return Ok(lines);
+	}
+	// a model edited in the last second is not in its file yet
+	let dirs: BTreeSet<&PathBuf> = ids.iter().map(|id| &registry.sessions[id].dir).collect();
+	for dir in dirs {
+		let _ = client::get(&format!("/flush?{}", client::query(&[("dir", &dir.to_string_lossy())])));
 	}
 	let mut system = System::new().map_err(|e| Error(format!("list processes: {e}")))?;
 	system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));

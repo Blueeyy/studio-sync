@@ -331,6 +331,10 @@ fn status() {
 			"  writeback: {}",
 			if p["writeback"] == true { "on (Studio model edits save to their files)" } else { "off (disk -> Studio)" }
 		);
+		let autosave = strings(&p["autosave"]);
+		if !autosave.is_empty() {
+			println!("  autosave in copies: {}", autosave.join(", "));
+		}
 		if let Some(error) = p["error"].as_str() {
 			println!("  ERROR {error}");
 		}
@@ -434,9 +438,10 @@ fn wait(args: &[String]) {
 			4,
 		);
 	}
-	let saved = strings(&result["saved"]);
-	for file in &saved[..saved.len().min(WAIT_NAMES)] {
-		println!("saved from Studio: {file}");
+	let mut saved: Vec<String> = strings(&result["saved"]).iter().map(|file| format!("saved from Studio: {file}")).collect();
+	saved.extend(strings(&result["moved"]).iter().map(|what| format!("from Studio, {what}")));
+	for line in saved.iter().take(WAIT_NAMES) {
+		println!("{line}");
 	}
 	if saved.len() > WAIT_NAMES {
 		println!("+{} more saved from Studio: studio-sync changes", saved.len() - WAIT_NAMES);

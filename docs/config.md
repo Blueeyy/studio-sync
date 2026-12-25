@@ -9,6 +9,7 @@
 	"roots": [["ReplicatedStorage", "shared"], ["ServerScriptService", "server"]],
 	"readOnly": [["ReplicatedStorage", "Packages"]],
 	"writeback": true,
+	"autosave": [["ReplicatedStorage", "Assets"]],
 	"content": { "dir": "places/main", "sources": ["src/shared/meshes.luau"] },
 	"snapshot": { "dir": "place", "ignore": [["Workspace", "Temp"]] },
 	"copy": { "command": ["lune", "run", "build", "dev", "main"], "output": "build/main.rbxl" }
@@ -19,6 +20,7 @@
 - `roots`: the DataModel paths to sync. Under a root, Studio matches the disk. On connect, Studio removes what has no file (after a backup). Default: each service, or service child, that the project maps from a `$path`.
 - `readOnly`: roots that sync to Studio but never back. Default: the `Packages`-style folders among the roots.
 - `writeback`: `false` stops Studio model edits from saving to their files (files -> Studio only, like Rojo).
+- `autosave`: folders of assets that need no `pull`. In a copy, what is made, renamed, moved or deleted in them changes the files by itself (see below). A folder that is not under a root of its own syncs in copies only, so a dev place is left alone.
 - `content`: the bake receiver (`POST /content/*`). A Studio script posts `.rbxm` files that replace `dir`. `bake.json` there records the sha256 of each file in `sources`, so a build can refuse a stale bake.
 - `snapshot`: `dir` is where `snapshot` saves the place (default `place`). `ignore` lists the paths that `snapshot` leaves out.
 - `copy`: for a project that builds its full place itself (its content kept in another format than a snapshot). `open --copy` runs `command` in the project dir, then opens a copy of `output` named for the copy's session. `open --copy --code-only` still builds code only.
@@ -35,6 +37,7 @@
 | rename, move or delete | nothing; the next connect restores it |
 | edit a Package, `.rbxmx`, `.json`, `.txt` or `.model.json` instance | nothing (read-only). Edit the file. |
 
+- **An `autosave` folder saves by itself, in copies only.** After 1 s of quiet, and at each `wait` and `close`, the plugin compares the folder with its files: a new item becomes a `.rbxm` file, a rename or a move renames or moves the file, a delete deletes it (the file goes to `backups/<project>/<time>-removed/` first). An undo puts the same bytes back, so git shows no change. A folder on disk is a `Folder`. A new `Folder` that holds items becomes one too; any other new instance, a `Folder` of parts included, is one item and one file. Tags and attributes of a `Folder` on disk are not saved. Two items of one name, or a name that no file can have, stay as they are: `wait` exits 3 and says which. Code in the folder still goes one way.
 - **Models: the side that changed wins.** The daemon records, for each place, the version of each synced `.rbxm` model that Studio and its file last agreed on (`~/.config/studio-sync/agreed/<project>.json`). On a connect it compares both sides with it: if only the file changed (a `git pull` while Studio was closed), Studio loads the file; if only Studio changed (an edit while the daemon was down), Studio's version is saved over the file. If both changed, or nothing is recorded yet, Studio wins and the file goes to `backups/<project>/<time>-replaced/` first. A new copy is the exception: it was built from the files and holds no work, so its first connect writes nothing, and loads only a file changed since the build. While connected, any edit of a model in Studio saves to its file, tags included, and a model file change loads in Studio, unless Studio has an unsaved edit of it: then Studio's version is saved over the file, after the same backup.
 - **Connect makes Studio's code match the disk.** Opening the place, resuming, restarting the daemon, or `studio-sync wait --full` is a full sync. Scripts that differ, and Studio-only instances under the roots, go to `backups/<project>/<time>-studio/`. Then the daemon replaces or removes them. A module generated from a `.json` or `.txt` file is replaced without a backup: it holds no work, and Rojo words it differently from the sync, so every built copy differs.
 - **`wait` checks what Studio holds.** After Studio applies the last version, it looks up each synced instance at its path and compares each script's text with its file. Something gone, renamed or moved means one full sync. Text that differs is left alone and `wait` exits 3 until the file or Studio changes (`studio-sync resync` replaces it). No file event tells of an undo or a script in Studio: only this check does, so `status` shows what the last `wait` found.

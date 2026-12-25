@@ -81,6 +81,9 @@ local function newDaemon()
 		delta = nil,
 		sent = {}, -- what the plugin said on its socket
 		saves = {},
+		autosave = {},
+		changes = {}, -- what the autosave folders changed on disk
+		refuse = nil, -- a path the daemon can't save
 		backups = {},
 		trees = 0,
 		failModel = {},
@@ -122,6 +125,8 @@ local function newDaemon()
 				version = daemon.version,
 				writeback = true,
 				roots = { { "ServerStorage", ROOT } },
+				autosave = daemon.autosave,
+				built = daemon.built,
 				nodes = daemon.nodes,
 			})
 		elseif route == "/changes" then
@@ -143,6 +148,23 @@ local function newDaemon()
 				return answer(500, "disk says no")
 			end
 			return answer(200, modelBase64(file))
+		elseif route == "/folder" or route == "/move" or route == "/remove" or route == "/pull" then
+			local function pathIn(parameter: string): string?
+				local raw = string.match(request.Url, `[?&]{parameter}=([^&]*)`)
+				return raw and table.concat(RealHttp:JSONDecode(urlDecode(raw)), ".", 3)
+			end
+			local path, to = pathIn("path"), pathIn("to")
+			if (to or path) == daemon.refuse then
+				return answer(200, { ok = false, error = "no such name" })
+			end
+			local verb = if route == "/pull" then "new" else string.sub(route, 2)
+			table.insert(daemon.changes, `{verb} {path}{if to then " > " .. to else ""}`)
+			return answer(200, {
+				ok = true,
+				file = `{to or path}.rbxm`,
+				modelHash = "same",
+				version = daemon.version,
+			})
 		elseif route == "/save" then
 			local mode = string.match(request.Url, "[?&]mode=([^&]*)")
 			local path = urlDecode(string.match(request.Url, "[?&]path=([^&]*)"))
@@ -485,6 +507,161 @@ scenario("failed node", function(daemon, _, start)
 	check("and cleared the report", #lastReport().errors == 0, RealHttp:JSONEncode(lastReport()))
 end)
 
+-- An autosave folder: what is made, renamed, moved and deleted in it goes to disk by itself
+local function autosaving(daemon)
+	daemon.autosave = { { "ServerStorage", ROOT } }
+	daemon.built = { "m.rbxm" }
+	daemon.nodes = {
+		{ path = { "ServerStorage", ROOT }, className = "Folder", kind = "dir", hash = "root" },
+		{ path = { "ServerStorage", ROOT, "f" }, className = "Folder", kind = "dir", hash = "f" },
+		modelNode("m"),
+	}
+end
+
+local function flush(daemon)
+	local before = #daemon.said("flushed")
+	daemon.push({ type = "flush", seq = 1 })
+	daemon.nextSaid("flushed", before)
+end
+
+local function changesOf(daemon, act: () -> ()): string
+	table.clear(daemon.changes)
+	act()
+	flush(daemon)
+	return table.concat(daemon.changes, ", ")
+end
+
+scenario("autosave", function(daemon, _, start)
+	autosaving(daemon)
+	local s = start(function()
+		-- as a copy is built: all of it is there
+		local built = Instance.new("Folder")
+		built.Name = ROOT
+		local folder = Instance.new("Folder")
+		folder.Name = "f"
+		folder.Parent = built
+		local model = Instance.new("Part")
+		model.Name = "m"
+		model.Parent = built
+		built.Parent = ServerStorage
+	end)
+	local root = ServerStorage:FindFirstChild(ROOT) :: Instance
+	local m = root:FindFirstChild("m") :: Instance
+	local f = root:FindFirstChild("f") :: Instance
+	check("autosave: a new copy compares nothing", #daemon.saves == 0, #daemon.saves)
+
+	local function expect(name: string, wanted: string, act: () -> ())
+		local got = changesOf(daemon, act)
+		check(`autosave: {name}`, got == wanted, got)
+	end
+	local part = Instance.new("Part")
+	expect("a new item", "new p", function()
+		part.Name = "p"
+		part.Parent = root
+	end)
+	expect("a rename", "move p > q", function()
+		part.Name = "q"
+	end)
+	expect("a move", "move q > f.q", function()
+		part.Parent = f
+	end)
+	expect("a folder's rename takes what is in it along", "move f > g", function()
+		f.Name = "g"
+	end)
+	expect("nothing to do", "", function() end)
+	expect("a delete and its undo", "remove g.q, new g.q", function()
+		part.Parent = nil
+		flush(daemon)
+		part.Parent = f
+	end)
+	expect("the name of a deleted item", "remove m, move g.q > m", function()
+		m.Parent = nil
+		part.Parent = root
+		part.Name = "m"
+	end)
+	expect("a new folder around an item is a folder", "folder box, move m > box.m", function()
+		local box = Instance.new("Folder")
+		box.Name = "box"
+		part.Parent = box
+		box.Parent = root
+	end)
+	expect("another new folder is an item", "new effect", function()
+		local effect = Instance.new("Folder")
+		effect.Name = "effect"
+		Instance.new("Part").Parent = effect
+		effect.Parent = root
+	end)
+
+	-- the edits of a moved item save under its new path
+	table.clear(daemon.saves)
+	part:SetAttribute("edited", true)
+	check(
+		"autosave: a moved item's edit",
+		untilTrue(function()
+			local save = daemon.saves[1]
+			return save and save.path == RealHttp:JSONEncode({ "ServerStorage", ROOT, "box", "m" })
+		end),
+		RealHttp:JSONEncode(daemon.saves)
+	)
+
+	-- two of one name: nothing is lost or deleted, and `wait` hears of it
+	local twin = part:Clone()
+	expect("two of one name", "", function()
+		twin.Parent = part.Parent
+	end)
+	local reports = daemon.said("report")
+	check("autosave: names the two", string.find(reports[#reports].errors[1] or "", "2 items have this name", 1, true))
+	local checks = #daemon.said("verified")
+	daemon.push({ type = "verify", seq = 9 })
+	local verified = daemon.nextSaid("verified", checks)
+	check("autosave: neither is missing", verified and #verified.missing == 0, RealHttp:JSONEncode(verified))
+	expect("until one gets another", "new box.n", function()
+		twin.Name = "n"
+	end)
+	check("autosave: the report clears", next(s.itemErrors) == nil)
+
+	-- a name that no file can have
+	daemon.refuse = "box.bad"
+	expect("a bad name", "", function()
+		twin.Name = "bad"
+	end)
+	check("autosave: the item stays", twin.Parent and s.held[twin])
+	expect("and a good one", "move box.n > box.good", function()
+		twin.Name = "good"
+	end)
+
+	-- the folder itself is never deleted from disk
+	expect("the folder itself", "", function()
+		root.Parent = nil
+	end)
+	root.Parent = ServerStorage
+end)
+
+-- News from before Studio's own change neither brings back nor removes anything
+scenario("autosave: older news", function(daemon, _, start)
+	autosaving(daemon)
+	start()
+	local root = ServerStorage:FindFirstChild(ROOT) :: Instance
+	local m = root:FindFirstChild("m") :: Instance
+	m.Name = "k"
+	daemon.version = 2
+	daemon.push({ type = "flush", seq = 1 })
+	check("older news: flushed", daemon.nextSaid("flushed", 0))
+	check("older news: moved", daemon.changes[1] == "move m > k", daemon.changes[1])
+	daemon.delta = { upserts = { modelNode("m") }, removes = { { "ServerStorage", ROOT, "k" } } }
+	daemon.push({ type = "version", epoch = "e1", version = 2 })
+	check("older news: read", daemon.nextSaid("applied", 0))
+	check("older news: nothing came back", not root:FindFirstChild("m"))
+	check("older news: nothing went", m.Parent == root)
+
+	-- what the disk says after that counts
+	daemon.version = 3
+	daemon.delta = { removes = { { "ServerStorage", ROOT, "k" } } }
+	daemon.push({ type = "version", epoch = "e1", version = 3 })
+	check("newer news: read", daemon.nextSaid("applied", 1))
+	check("newer news: a file deleted on disk goes", not m.Parent)
+end)
+
 -- A check stays cheap on a big project, and waits for a sync in progress
 scenario("big project", function(daemon, _, start)
 	for i = 1, 3000 do
@@ -530,7 +707,11 @@ scenario("play", function(daemon, Sync)
 			return if asks < 3 then "Game" else "x-copy-abc123.rbxl"
 		end,
 	})
-	check("play: waits for a copy's name", asks >= 3 and late and string.find(late.url, "session=abc123", 1, true), late and late.url)
+	check(
+		"play: waits for a copy's name",
+		asks >= 3 and late and string.find(late.url, "session=abc123", 1, true),
+		late and late.url
+	)
 end)
 
 -- A copy that Studio names after plugins start still asks for its own project

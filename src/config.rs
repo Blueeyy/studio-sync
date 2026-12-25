@@ -21,6 +21,9 @@ pub struct Config {
 	pub read_only: Option<Vec<Vec<String>>>,
 	#[serde(default = "yes")]
 	pub writeback: bool,
+	// Folders that save by themselves in a copy: what is made, renamed, moved or deleted in them, not only edits.
+	#[serde(default)]
+	pub autosave: Vec<Vec<String>>,
 	#[serde(default)]
 	pub content: Option<Content>,
 	#[serde(default)]

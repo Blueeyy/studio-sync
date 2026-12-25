@@ -92,6 +92,8 @@ pub struct Generated {
 	pub nodes: Nodes,
 	pub places: BTreeMap<String, Place>,
 	pub roots: Vec<Vec<String>>,
+	// the roots without the autosave folders: what a Studio that is not a copy syncs
+	pub place_roots: Vec<Vec<String>>,
 	pub read_only: Vec<Vec<String>>,
 }
 
@@ -234,7 +236,9 @@ pub fn generate(dir: &Path, config: &Config, reuse: Option<Reuse>) -> Res<Genera
 	let project = read_json(&dir.join(&config.project))?;
 	let layout = layout::read(dir, &config.project)?;
 	let (default_roots, default_read_only) = default_roots(&project);
-	let roots = config.roots.clone().unwrap_or(default_roots);
+	let place_roots = config.roots.clone().unwrap_or(default_roots);
+	let mut roots = place_roots.clone();
+	roots.extend(config.autosave.iter().filter(|a| !place_roots.iter().any(|r| starts_with(a, r))).cloned());
 	let read_only = config
 		.read_only
 		.clone()
@@ -251,7 +255,7 @@ pub fn generate(dir: &Path, config: &Config, reuse: Option<Reuse>) -> Res<Genera
 		places: BTreeMap::new(),
 	};
 	collector.collect(&layout, &mut Vec::new(), false, None)?;
-	Ok(Generated { nodes: collector.nodes, places: collector.places, roots, read_only: collector.read_only })
+	Ok(Generated { nodes: collector.nodes, places: collector.places, roots, place_roots, read_only: collector.read_only })
 }
 
 static NO_MODEL: Value = Value::Null;

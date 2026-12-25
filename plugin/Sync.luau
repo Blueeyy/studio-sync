@@ -18,7 +18,8 @@
 
 	Other instances (Parts, models, values) made in Studio are saved with
 	Sync.pull (the toolbar's "Save to disk", or `studio-sync pull` from a shell);
-	after that they are synced models too.
+	after that they are synced models too. In a copy, the project's autosave folders
+	need no pull: what is made, renamed, moved or deleted in them goes to disk by itself.
 
 	No dependency on the `plugin` global, so the same source runs from the
 	plugin, the command bar or an MCP:
@@ -34,7 +35,7 @@ local HttpService = game:GetService("HttpService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local SerializationService = game:GetService("SerializationService")
 
-local PLUGIN_VERSION = "3.2.1"
+local PLUGIN_VERSION = "3.3.0"
 local NAME_SECONDS = 30
 local DEFAULT_URL = "http://localhost:34999"
 local RETRY_OFFLINE = 3
@@ -102,6 +103,7 @@ function Sync.new(options: { [string]: any })
 		epoch = nil,
 		version = 0,
 		roots = {},
+		autosave = {}, -- the folders that save by themselves (copies only)
 		writeback = false,
 		socket = nil, -- the WebStreamClient while it is open
 		latest = nil, -- the newest { epoch, version } the daemon announced
@@ -112,6 +114,15 @@ function Sync.new(options: { [string]: any })
 		adopt = {}, -- key -> true: a pulled instance becomes its model node without being replaced
 		modelHooks = {}, -- key -> { instance, list = { RBXScriptConnection } }: models watched for edits
 		dirtyModels = {}, -- key -> os.clock() of the model's last edit
+		structureAt = nil, -- os.clock() of the last time something came, went or was renamed in an autosave folder
+		folderHooks = {}, -- Instance -> { RBXScriptConnection }: autosave folders watched for that
+		itemErrors = {}, -- key -> string: what can't be saved as it is (two items of one name)
+		held = {}, -- Instance -> true: the items those are about, which a sync leaves alone
+		written = {}, -- { key, version }: what this Studio changed on disk; a delta up to that version is older
+		-- Instance -> { file, studio }: a model's file hash and the hash of what Studio serialized for it,
+		-- when they last matched, and when Studio first saw it
+		contents = setmetatable({}, { __mode = "k" }),
+		originals = setmetatable({}, { __mode = "k" }),
 		saveScheduled = false,
 		saving = false, -- a model save is in flight
 		applying = false, -- a full sync or a delta is being applied
@@ -149,15 +160,29 @@ local function socketUrl(s, path: string): string
 	return (string.gsub(url(s, path), "^http", "ws"))
 end
 
+-- Studio allows about 500 requests a minute; a big batch waits for more of them.
+local RATE_ERROR = "exceeded limit"
+local RATE_WAIT = 5
+local RATE_TRIES = 24
+
 -- Returns the status code and body; raises only when the daemon is unreachable.
 local function request(s, method: string, path: string, body: string?): (number, string)
-	local response = HttpService:RequestAsync({
+	local options = {
 		Url = url(s, path),
 		Method = method,
 		Body = body,
 		Headers = if body then { ["Content-Type"] = "application/json" } else nil,
-	})
-	return response.StatusCode, response.Body
+	}
+	for _ = 1, RATE_TRIES do
+		local ok, response = pcall(HttpService.RequestAsync, HttpService, options)
+		if ok then
+			return response.StatusCode, response.Body
+		elseif not string.find(tostring(response), RATE_ERROR, 1, true) or s.stopped then
+			error(response, 0)
+		end
+		task.wait(RATE_WAIT)
+	end
+	error("Studio's web request limit", 0)
 end
 
 local function postJson(s, path: string, value: any): any
@@ -426,6 +451,43 @@ end
 
 -- -- known: what the plugin last saw on disk -----------------------------------
 
+local function isUnder(path: { string }, folder: { string }): boolean
+	if #path < #folder then
+		return false
+	end
+	for index, name in folder do
+		if path[index] ~= name then
+			return false
+		end
+	end
+	return true
+end
+
+-- In an autosave folder, or the folder itself.
+local function isAutosaved(s, path: { string }?): boolean
+	if path then
+		for _, folder in s.autosave do
+			if isUnder(path, folder) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- The instance of a synced path. With two of one name, the one the sync made.
+local function currentAt(s, path: { string }): Instance?
+	local found = find(path)
+	local entry = s.known[keyOf(path)]
+	if entry and found ~= entry.instance then
+		local at = pathOf(entry.instance)
+		if at and keyOf(at) == keyOf(path) then
+			return entry.instance
+		end
+	end
+	return found
+end
+
 local function unhook(s, key: string)
 	local hooks = s.modelHooks[key]
 	if hooks then
@@ -436,7 +498,7 @@ local function unhook(s, key: string)
 	end
 end
 
-local hookModel
+local hookModel, watchFolder, unwatchFolder
 
 local function remember(s, node: any, instance: Instance)
 	local key = keyOf(node.path)
@@ -463,6 +525,9 @@ local function remember(s, node: any, instance: Instance)
 	else
 		unhook(s, key)
 	end
+	if node.kind == "dir" and isAutosaved(s, node.path) then
+		watchFolder(s, instance)
+	end
 end
 
 local function forget(s, path: { string })
@@ -478,6 +543,7 @@ local function forget(s, path: { string })
 		if key == prefix or string.sub(key, 1, #prefix + 1) == prefix .. SEP then
 			s.known[key] = nil
 			unhook(s, key)
+			unwatchFolder(s, entry.instance)
 			if s.byInstance[entry.instance] == key then
 				s.byInstance[entry.instance] = nil
 			end
@@ -556,7 +622,7 @@ end
 -- Otherwise the file is loaded. Returns the instance and the node to remember.
 local function applyModel(s, node: any, counts: Counts, kept: { string }?): (Instance?, any)
 	local key = keyOf(node.path)
-	local existing = find(node.path)
+	local existing = currentAt(s, node.path)
 	local previous = s.known[key]
 	if
 		existing
@@ -565,8 +631,19 @@ local function applyModel(s, node: any, counts: Counts, kept: { string }?): (Ins
 		s.adopt[key] = nil
 		return existing, node
 	end
+	if
+		not existing
+		and previous
+		and isAutosaved(s, node.path)
+		and (s.held[previous.instance] or (not kept and previous.modelHash == node.modelHash))
+	then
+		-- renamed or deleted in Studio a moment ago, or stuck under a bad name: not lost
+		return previous.instance, node
+	end
 	if existing and saveable(s, node) then
-		if kept then
+		if kept and s.built and s.built[node.model] then
+			return existing, node
+		elseif kept then
 			table.insert(kept, key)
 			return existing, node
 		elseif s.dirtyModels[key] and previous and previous.instance == existing then
@@ -653,6 +730,9 @@ local function report(s)
 	for _, list in s.nodeErrors do
 		table.move(list, 1, #list, #errors + 1, errors)
 	end
+	for _, message in s.itemErrors do
+		table.insert(errors, message)
+	end
 	table.sort(errors)
 	if table.concat(errors, "\n") == table.concat(s.errors, "\n") then
 		return
@@ -676,7 +756,7 @@ end
 
 -- -- Studio -> disk: watching ----------------------------------------------------
 
-local saveModel, saveModels, recordLoads
+local saveModel, saveModels, saveStructure, recordLoads
 
 local function modelEdited(s, key: string)
 	s.dirtyModels[key] = os.clock()
@@ -696,15 +776,26 @@ function hookModel(s, key: string, model: Instance)
 	local list = {}
 	local hooks = { instance = model, list = list, armed = false }
 	local function edited()
-		if hooks.armed then
-			modelEdited(s, key)
+		-- by the instance: a renamed item has another key
+		local now = s.byInstance[model]
+		if hooks.armed and now then
+			modelEdited(s, now)
 		end
 	end
 	local function watchOne(instance: Instance)
 		table.insert(list, instance.Changed:Connect(edited))
 		table.insert(list, instance.AttributeChanged:Connect(edited))
 	end
-	watchOne(model)
+	-- the file's own name and folder say what the model is called and where it is
+	table.insert(
+		list,
+		model.Changed:Connect(function(property)
+			if property ~= "Name" and property ~= "Parent" then
+				edited()
+			end
+		end)
+	)
+	table.insert(list, model.AttributeChanged:Connect(edited))
 	for _, descendant in model:GetDescendants() do
 		watchOne(descendant)
 	end
@@ -724,9 +815,56 @@ function hookModel(s, key: string, model: Instance)
 	end)
 end
 
+-- Something came, went or was renamed in an autosave folder: compared with the files once Studio is quiet.
+local function structureChanged(s)
+	s.structureAt = os.clock()
+	if not s.saveScheduled then
+		s.saveScheduled = true
+		task.delay(MODEL_DEBOUNCE, saveModels, s)
+	end
+end
+
+function unwatchFolder(s, folder: Instance)
+	local list = s.folderHooks[folder]
+	if list then
+		s.folderHooks[folder] = nil
+		for _, connection in list do
+			connection:Disconnect()
+		end
+	end
+end
+
+function watchFolder(s, folder: Instance)
+	if s.folderHooks[folder] then
+		return
+	end
+	local list = {}
+	local function changed()
+		structureChanged(s)
+	end
+	local function watchName(child: Instance)
+		table.insert(list, child:GetPropertyChangedSignal("Name"):Connect(changed))
+	end
+	for _, child in folder:GetChildren() do
+		watchName(child)
+	end
+	table.insert(
+		list,
+		folder.ChildAdded:Connect(function(child)
+			watchName(child)
+			changed()
+		end)
+	)
+	table.insert(list, folder.ChildRemoved:Connect(changed))
+	s.folderHooks[folder] = list
+end
+
 local function unhookAll(s)
 	for key in s.modelHooks do
 		unhook(s, key)
+	end
+	for folder in s.folderHooks do
+		unwatchFolder(s, folder)
 	end
 	for _, connection in s.connections do
 		connection:Disconnect()
@@ -820,8 +958,15 @@ local function applyFull(s, data: any): Counts
 	end
 
 	-- a model that is still what was loaded stays (applyModel compares the previous entries)
-	local previous = s.known
+	local previous, previousKeys = s.known, s.byInstance
 	s.writeback = data.writeback and s.writebackEnabled
+	s.autosave = if s.writeback then data.autosave or {} else {}
+	s.written = {}
+	-- the models a copy holds as it was built: nothing to compare
+	s.built = {}
+	for _, file in data.built or {} do
+		s.built[file] = true
+	end
 	s.known, s.byInstance = {}, {}
 	for key, entry in previous do
 		if entry.kind == "model" then
@@ -858,6 +1003,12 @@ local function applyFull(s, data: any): Counts
 	end
 	for _, instance in doomed do
 		local path = pathOf(instance)
+		if next(previous) and isAutosaved(s, path) and (not previousKeys[instance] or s.held[instance]) then
+			-- made in Studio while the daemon was away, or not saved yet: a save is due, not a removal
+			wanted[instance] = true
+			structureChanged(s)
+			continue
+		end
 		if isScript(instance) and #instance:GetChildren() == 0 then
 			table.insert(items, { path = path, source = currentText(instance) })
 		else
@@ -888,12 +1039,21 @@ local function applyFull(s, data: any): Counts
 			unhook(s, key)
 		end
 	end
+	for folder in s.folderHooks do
+		if not s.byInstance[folder] then
+			unwatchFolder(s, folder)
+		end
+	end
 	-- each model Studio kept goes to the daemon, which compares both sides with the version they
 	-- last agreed on: the side that changed since wins (Studio, when both did)
 	s.saving = true
 	for _, key in kept do
+		local before = previous[key]
+		local edited = s.dirtyModels[key] and before and before.instance == s.known[key].instance
 		s.dirtyModels[key] = nil
-		local ok, action = pcall(saveModel, s, key, "connect", "")
+		-- edited while the daemon was away: the file it came from is known, so the daemon can tell if that changed too
+		local ok, action =
+			pcall(saveModel, s, key, if edited then "edit" else "connect", if edited then before.modelHash else "")
 		local entry = s.known[key]
 		if not ok then
 			table.insert(errors, `{display(string.split(key, SEP))}: not saved: {action}`)
@@ -915,11 +1075,28 @@ local function applyFull(s, data: any): Counts
 	return counts
 end
 
+-- Studio changed this path on disk after the version a delta brings: the delta is older news.
+local function isOlder(s, path: { string }, version: number): boolean
+	for _, write in s.written do
+		if version <= write.version and isUnder(path, write.path) then
+			return true
+		end
+	end
+	return false
+end
+
 local function applyDelta(s, data: any): Counts
 	local counts = { created = 0, updated = 0, removed = 0 }
 	for _, path in data.removes do
+		if isOlder(s, path, data.version) then
+			continue
+		end
 		local entry = s.known[keyOf(path)]
 		local instance = if entry and entry.instance.Parent then entry.instance else find(path)
+		if not entry and isAutosaved(s, path) then
+			-- deleted or renamed in Studio: what is there now is another item, not saved yet
+			instance = nil
+		end
 		forget(s, path) -- first: a watched model's removal is no edit to save
 		if instance and instance.Parent and pathOf(instance) and keyOf(pathOf(instance) :: any) == keyOf(path) then
 			instance:Destroy()
@@ -947,12 +1124,20 @@ local function applyDelta(s, data: any): Counts
 		)
 	end
 	for _, node in data.upserts do
+		if isOlder(s, node.path, data.version) then
+			continue
+		end
 		local result, effective = applyOne(s, node, counts)
 		if result then
 			remember(s, effective, result)
 		end
 	end
 	recordLoads(s)
+	for index = #s.written, 1, -1 do
+		if s.written[index].version < data.version then
+			table.remove(s.written, index)
+		end
+	end
 	s.version = data.version
 	if data.writeback ~= nil then
 		s.writeback = data.writeback and s.writebackEnabled
@@ -960,15 +1145,23 @@ local function applyDelta(s, data: any): Counts
 	return counts
 end
 
--- Runs a full sync or a delta. A check of what Studio holds waits for it to end.
-local function applying(s, apply: (any, any) -> Counts, data: any): Counts
-	s.applying = true
-	local ok, counts = pcall(apply, s, data)
-	s.applying = false
-	if not ok then
-		error(counts, 0)
+local function settled(s)
+	while s.saving or s.applying do
+		task.wait()
 	end
-	return counts
+end
+
+-- Runs the fetch of a full sync or a delta, and its apply. Saves and checks wait for it to end: a
+-- save between the two would make what was fetched old.
+local function applying(s, apply: () -> ...any): ...any
+	settled(s)
+	s.applying = true
+	local results = table.pack(pcall(apply))
+	s.applying = false
+	if not results[1] then
+		error(results[2], 0)
+	end
+	return table.unpack(results, 2, results.n)
 end
 
 -- -- pull: save any instance as a model file -------------------------------------------
@@ -1139,6 +1332,54 @@ end
 
 -- -- model saves ---------------------------------------------------------------------
 
+local function contentHash(encoded: string): string
+	return EncodingService:ComputeStringHash(encoded, Enum.HashAlgorithm.Sha1)
+end
+
+-- Studio's version of a model and its file match now.
+local function matched(s, instance: Instance, file: string, studio: string)
+	s.contents[instance] = { file = file, studio = studio }
+	if not s.originals[instance] then
+		s.originals[instance] = s.contents[instance]
+	end
+end
+
+-- The file hash of the version Studio first saw, when Studio holds that version again (an undo).
+local function undone(s, instance: Instance, studio: string): string
+	local first = s.originals[instance]
+	return if first and first.studio == studio then first.file else ""
+end
+
+-- Reads what each autosaved model serializes to, one a frame, before anyone edits it. It tells an
+-- edit from an event that changes nothing (a sound that loads), and an undo from another edit.
+local function readContents(s)
+	if s.reading then
+		return
+	end
+	s.reading = true
+	local instances = {}
+	for _, entry in s.known do
+		if entry.kind == "model" and isAutosaved(s, entry.path) then
+			table.insert(instances, entry.instance)
+		end
+	end
+	for _, instance in instances do
+		if s.contents[instance] then
+			continue
+		end
+		task.wait()
+		if s.stopped or s.status ~= "connected" then
+			break
+		end
+		local ok, encoded = pcall(serializeBase64, instance)
+		local key = s.byInstance[instance]
+		if ok and key and not s.dirtyModels[key] and not s.contents[instance] then
+			matched(s, instance, s.known[key].modelHash, contentHash(encoded))
+		end
+	end
+	s.reading = false
+end
+
 -- Saves one synced model over its file; the answer's hash keeps the next delta from reloading it.
 -- `base` is the file Studio's version comes from: the daemon backs up a file that is not it.
 -- A full sync passes "", since Studio's instance did not come from the file as it is now.
@@ -1149,10 +1390,21 @@ function saveModel(s, key: string, mode: string, base: string?): string?
 	if not (entry and entry.kind == "model" and entry.instance.Parent) then
 		return nil
 	end
+	local instance = entry.instance
+	local encoded = serializeBase64(instance)
+	local studio = contentHash(encoded)
+	local undo = ""
+	if mode == "edit" then
+		local last = s.contents[instance]
+		if last and last.studio == studio and last.file == entry.modelHash then
+			return "none"
+		end
+		undo = undone(s, instance, studio)
+	end
 	local path = HttpService:UrlEncode(HttpService:JSONEncode(entry.path))
 	local route =
-		`/save?upload={HttpService:GenerateGUID(false)}&mode={mode}&base={base or entry.modelHash}&path={path}`
-	local status, body = upload(s, route, serializeBase64(entry.instance))
+		`/save?upload={HttpService:GenerateGUID(false)}&mode={mode}&base={base or entry.modelHash}&undo={undo}&path={path}`
+	local status, body = upload(s, route, encoded)
 	if status ~= 200 then
 		error(`daemon answered {status}: {body}`)
 	end
@@ -1166,6 +1418,12 @@ function saveModel(s, key: string, mode: string, base: string?): string?
 			s.log(`[studio-sync] saved {display(entry.path)}`)
 		end
 		entry.modelHash = result.modelHash
+		if result.action ~= "load" then
+			matched(s, instance, result.modelHash, studio)
+		end
+		if result.action == "saved" and result.version then
+			table.insert(s.written, { path = entry.path, version = result.version })
+		end
 		return result.action
 	end
 	warnOnce(s, "save" .. key .. tostring(result.error), `{display(entry.path)} not saved: {result.error}`)
@@ -1187,15 +1445,402 @@ function recordLoads(s)
 	s.saving = wasSaving
 end
 
+-- -- autosave: what is made, renamed, moved or deleted in an autosave folder ------------
+
+-- Asks the daemon for one change to the files: "/folder", "/move" or "/remove".
+local function changeFiles(s, route: string, path: { string }, to: { string }?): (boolean, any)
+	local query = `{route}?path={HttpService:UrlEncode(HttpService:JSONEncode(path))}`
+	if to then
+		query ..= `&to={HttpService:UrlEncode(HttpService:JSONEncode(to))}`
+	end
+	local result = postJson(s, query, {})
+	if result.ok then
+		for _, changed in { path, to } do
+			table.insert(s.written, { path = changed, version = result.version })
+		end
+	end
+	return result.ok, result
+end
+
+-- What is known about `from`, and about all in it, is now about `to`.
+local function rekey(s, from: { string }, to: { string })
+	local moved = {}
+	for key, entry in s.known do
+		if isUnder(entry.path, from) then
+			moved[key] = entry
+		end
+	end
+	for key in moved do
+		s.known[key] = nil
+	end
+	for key, entry in moved do
+		local path = table.clone(to)
+		table.move(entry.path, #from + 1, #entry.path, #to + 1, path)
+		local now = keyOf(path)
+		entry.path = path
+		s.known[now] = entry
+		s.byInstance[entry.instance] = now
+		for _, byKey in { s.modelHooks, s.dirtyModels, s.loaded, s.nodeErrors } :: { any } do
+			local value = byKey[key]
+			byKey[key] = nil
+			byKey[now] = value
+		end
+	end
+end
+
+local function adopt(s, key: string, instance: Instance)
+	local entry = s.known[key]
+	s.byInstance[entry.instance] = nil
+	entry.instance = instance
+	s.byInstance[instance] = key
+end
+
+-- A new folder that holds items, such as one that some were grouped into, or a deleted one that came
+-- back, is a folder on disk too. Any other new folder is one item.
+local function holdsItems(s, instance: Instance): boolean
+	if instance.ClassName ~= "Folder" or next(instance:GetAttributes()) or #instance:GetTags() > 0 then
+		return false -- a folder on disk has only a name
+	end
+	for _, child in instance:GetChildren() do
+		if s.byInstance[child] or s.originals[child] or holdsItems(s, child) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Compares the autosave folders with what the files hold, and changes the files to match: an item is
+-- a file, and a folder on disk is a folder. Returns whether it changed any; what it can't save is in
+-- s.itemErrors. Raises when the daemon is away.
+function saveStructure(s): boolean
+	s.structureAt = nil
+	local changed = false
+	local problems = {}
+	local items = {} -- what is in Studio, folders before what is in them
+	local alive = {} -- the instances in `items`
+	local held = {} -- instances that share a name or can't be saved: their files stay until that is solved
+	local present = {}
+
+	local function walk(folder: Instance, path: { string })
+		local groups, names = {}, {}
+		for _, child in folder:GetChildren() do
+			local group = groups[child.Name]
+			if group then
+				table.insert(group, child)
+			else
+				groups[child.Name] = { child }
+				table.insert(names, child.Name)
+			end
+		end
+		for _, name in names do
+			local group = groups[name]
+			local childPath = table.clone(path)
+			table.insert(childPath, name)
+			local key = keyOf(childPath)
+			local entry = s.known[key]
+			local instance = if entry and table.find(group, entry.instance) then entry.instance else group[1]
+			if #group > 1 then
+				problems[key] =
+					`{display(childPath)}: {#group} items have this name, so only one of them is saved. Give each its own name`
+				for _, member in group do
+					held[member] = true
+				end
+			end
+			alive[instance] = true
+			local known = s.known[s.byInstance[instance]]
+			local isFolder = known ~= nil and known.kind == "dir"
+			if known and known.kind ~= "dir" and known.kind ~= "model" then
+				continue -- code: its file says what it is
+			end
+			if
+				not known
+				and entry
+				and entry.kind == "dir"
+				and instance.ClassName == entry.className
+				and not isAutosaved(s, pathOf(entry.instance))
+			then
+				-- another folder in the place of a deleted one
+				unwatchFolder(s, entry.instance)
+				adopt(s, key, instance)
+				watchFolder(s, instance)
+				isFolder = true
+			elseif not known and not entry then
+				isFolder = holdsItems(s, instance)
+			end
+			table.insert(items, { path = childPath, instance = instance, isFolder = isFolder })
+			if isFolder then
+				walk(instance, childPath)
+			end
+		end
+	end
+	for _, path in s.autosave do
+		local entry = s.known[keyOf(path)]
+		if not entry then
+			problems[keyOf(path)] = `{display(path)} is an autosave folder in studio-sync.json, but no folder on disk`
+		elseif find(path) == entry.instance then
+			-- one that is gone itself is a mistake that a full sync repairs, not a deletion of every file
+			table.insert(present, path)
+			walk(entry.instance, path)
+		end
+	end
+
+	local dead = {} -- key -> what the files hold and Studio does not
+	for key, entry in s.known do
+		if
+			(entry.kind == "dir" or entry.kind == "model")
+			and not alive[entry.instance]
+			and not held[entry.instance]
+		then
+			for _, path in present do
+				if #entry.path > #path and isUnder(entry.path, path) then
+					dead[key] = entry
+				end
+			end
+		end
+	end
+
+	local function remove(entry: any)
+		local ok, result = changeFiles(s, "/remove", entry.path)
+		if not ok then
+			problems[keyOf(entry.path)] = `{display(entry.path)} is still on disk: {result.error}`
+			return
+		end
+		changed = true
+		for key, other in dead do
+			if isUnder(other.path, entry.path) then
+				dead[key] = nil
+			end
+		end
+		s.log(`[studio-sync] deleted {display(entry.path)}`)
+		forget(s, entry.path)
+	end
+
+	local stuck = {} -- folders that could not move: nothing in them can either
+	local function isStuck(path: { string }): boolean
+		for _, folder in stuck do
+			if isUnder(path, folder) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function move(item: any)
+		local entry = s.known[s.byInstance[item.instance]]
+		local from = entry.path
+		local ok, result = changeFiles(s, "/move", from, item.path)
+		if not ok then
+			problems[keyOf(item.path)] = `{display(item.path)} not saved: {result.error}`
+			held[item.instance] = true
+			if item.isFolder then
+				table.insert(stuck, item.path)
+			end
+			return
+		end
+		changed = true
+		s.log(`[studio-sync] {display(from)} is now {display(item.path)}`)
+		rekey(s, from, item.path)
+		if not item.isFolder then
+			entry.model = result.file
+			-- its serialization has the new name, and is still what the file holds
+			local contents = s.contents[item.instance]
+			s.contents[item.instance], s.originals[item.instance] = nil, nil
+			local ok, encoded = pcall(serializeBase64, item.instance)
+			if ok and contents and not s.dirtyModels[keyOf(item.path)] then
+				matched(s, item.instance, entry.modelHash, contentHash(encoded))
+			end
+		end
+	end
+
+	-- an item that got the name of a deleted one
+	for _, item in items do
+		local key = keyOf(item.path)
+		local owner = s.byInstance[item.instance]
+		if owner and owner ~= key and dead[key] and dead[key].kind == "model" then
+			remove(dead[key])
+		end
+	end
+
+	for _, item in items do
+		if not item.isFolder or isStuck(item.path) then
+			continue
+		elseif not s.byInstance[item.instance] then
+			local ok, result = changeFiles(s, "/folder", item.path)
+			if ok then
+				changed = true
+				remember(s, { path = item.path, className = "Folder", kind = "dir" }, item.instance)
+			else
+				problems[keyOf(item.path)] = `{display(item.path)} not saved: {result.error}`
+				table.insert(stuck, item.path)
+			end
+		elseif s.byInstance[item.instance] ~= keyOf(item.path) then
+			move(item)
+		end
+	end
+
+	local moving = {}
+	for _, item in items do
+		local owner = s.byInstance[item.instance]
+		if not item.isFolder and owner and owner ~= keyOf(item.path) and not isStuck(item.path) then
+			table.insert(moving, item)
+		end
+	end
+	local moved = true
+	while moved do
+		moved = false
+		for index = #moving, 1, -1 do
+			local item = moving[index]
+			if not s.known[keyOf(item.path)] then
+				table.remove(moving, index)
+				move(item)
+				moved = true
+			end
+		end
+	end
+	-- items that traded names: each is saved over the file of its new name
+	local traded = {}
+	for _, item in moving do
+		local key = keyOf(item.path)
+		local target = s.known[key]
+		if target.kind == "model" and not dead[key] then
+			local entry = table.clone(target)
+			entry.instance = item.instance
+			traded[key] = entry
+		elseif not problems[key] then
+			problems[key] = `{display(item.path)} not saved: another item has this name on disk`
+		end
+	end
+	for key in traded do
+		unhook(s, key)
+	end
+	for key, entry in traded do
+		s.known[key] = entry
+		s.byInstance[entry.instance] = key
+		hookModel(s, key, entry.instance)
+		s.dirtyModels[key] = 0
+		changed = true
+	end
+
+	local unsaved = {}
+	for _, item in items do
+		if item.isFolder or s.byInstance[item.instance] or isStuck(item.path) then
+			continue
+		end
+		local key = keyOf(item.path)
+		if s.known[key] then
+			if s.known[key].kind == "model" and dead[key] then
+				-- another instance in the place of a deleted one
+				dead[key] = nil
+				unhook(s, key)
+				adopt(s, key, item.instance)
+				hookModel(s, key, item.instance)
+				s.dirtyModels[key] = 0
+				changed = true
+			else
+				problems[key] = problems[key] or `{display(item.path)} not saved: a folder on disk has this name`
+			end
+			continue
+		end
+		local ok, encoded = pcall(serializeBase64, item.instance)
+		local result
+		if not item.instance.Archivable then
+			result = { error = "its Archivable property is off" }
+		elseif not ok then
+			result = { error = tostring(encoded) }
+		else
+			local studio = contentHash(encoded)
+			local route = `/pull?mode=new&upload={HttpService:GenerateGUID(false)}&undo={undone(
+				s,
+				item.instance,
+				studio
+			)}&path={HttpService:UrlEncode(HttpService:JSONEncode(item.path))}`
+			local status, body = upload(s, route, encoded)
+			if status ~= 200 and status ~= 422 then
+				error(`daemon answered {status}: {body}`)
+			end
+			result = HttpService:JSONDecode(body)
+			if result.ok then
+				changed = true
+				table.insert(s.written, { path = item.path, version = result.version })
+				remember(s, {
+					path = item.path,
+					className = item.instance.ClassName,
+					kind = "model",
+					model = result.file,
+					modelHash = result.modelHash,
+				}, item.instance)
+				matched(s, item.instance, result.modelHash, studio)
+				s.dirtyModels[key] = os.clock() -- an edit during the upload had no watcher yet
+				s.log(`[studio-sync] saved {display(item.path)} (new)`)
+				continue
+			end
+		end
+		table.insert(unsaved, item.instance)
+		held[item.instance] = true
+		problems[key] = `{display(item.path)} not saved: {result.error}`
+	end
+
+	-- deletions come last: what an unsaved item took in keeps its file
+	local gone = {}
+	for _, entry in dead do
+		table.insert(gone, entry)
+	end
+	table.sort(gone, byDepth)
+	for _, entry in gone do
+		if not dead[keyOf(entry.path)] then
+			continue -- went with its folder
+		end
+		local kept = false
+		for _, instance in unsaved do
+			kept = kept or entry.instance:IsDescendantOf(instance)
+		end
+		for _, other in s.known do
+			kept = kept or (other ~= entry and isUnder(other.path, entry.path) and not dead[keyOf(other.path)])
+		end
+		if kept then
+			held[entry.instance] = true
+		else
+			remove(entry)
+		end
+	end
+
+	-- what a stuck folder holds stays as it is too
+	for _, item in items do
+		if isStuck(item.path) then
+			held[item.instance] = true
+		end
+	end
+	s.itemErrors, s.held = problems, held
+	report(s)
+	return changed
+end
+
 -- Saves the models that have been quiet for MODEL_DEBOUNCE (`now`: every edited one), one at a time.
 function saveModels(s, now: boolean?)
 	s.saveScheduled = false
-	if s.saving then
+	if s.saving or s.applying then
 		s.saveScheduled = true
 		task.delay(MODEL_DEBOUNCE, saveModels, s)
 		return
 	end
 	local clock, soonest = os.clock(), nil
+	if #s.autosave > 0 and (now or s.structureAt) and s.status == "connected" and not s.paused then
+		local left = if now then 0 else MODEL_DEBOUNCE - (clock - s.structureAt)
+		if left > 0 then
+			soonest = left
+		else
+			s.saving = true
+			local ok, changed = pcall(saveStructure, s)
+			if ok and changed and next(s.itemErrors) then
+				ok, changed = pcall(saveStructure, s) -- what was in the way may be gone now
+			end
+			s.saving = false
+			if not ok then
+				s.structureAt = os.clock()
+				warnOnce(s, "structure" .. tostring(changed), `saving the autosave folders failed: {changed}`)
+			end
+		end
+	end
 	local due = {}
 	for key, at in s.dirtyModels do
 		local left = MODEL_DEBOUNCE - (clock - at)
@@ -1364,12 +2009,6 @@ local function closeSocket(s)
 	ring(s)
 end
 
-local function settled(s)
-	while s.saving or s.applying do
-		task.wait()
-	end
-end
-
 -- A `wait` asks: every model edit goes to its file now, without the quiet time, and a node whose
 -- apply failed gets another try.
 local function flushModels(s, seq: number)
@@ -1420,7 +2059,9 @@ local function verify(s, seq: number)
 	end
 	local missing, edited = {}, {}
 	for _, entry in s.known do
-		if find(entry.path) ~= entry.instance then
+		if s.held[entry.instance] then
+			continue -- `errors` says why
+		elseif currentAt(s, entry.path) ~= entry.instance then
 			table.insert(missing, display(entry.path))
 		elseif entry.source and isScript(entry.instance) then
 			if (open[entry.instance] or (entry.instance :: any).Source) ~= entry.source then
@@ -1510,49 +2151,61 @@ end
 
 -- One full sync. Returns a summary line, or nil with the reason ("offline" | "unknown place" | a message).
 function Sync.connect(s): (string?, string?)
-	local ok, status, body = pcall(request, s, "GET", "/tree")
-	if not ok then
-		return nil, "offline"
+	if s.structureAt and next(s.known) then
+		-- while the daemon was away: these go to disk before the tree is read
+		settled(s)
+		s.saving = true
+		local ok = pcall(saveStructure, s)
+		s.saving = false
+		if not ok then
+			s.structureAt = os.clock() -- the next try has it all again
+			return nil, "offline"
+		end
 	end
-	if status == 404 then
-		return nil, "unknown place"
-	end
-	if status == 503 then
-		return nil, "offline" -- the daemon is still generating the project
-	end
-	if status ~= 200 then
-		return nil, `daemon answered {status}: {body}`
-	end
-	local counts = applying(s, applyFull, HttpService:JSONDecode(body))
-	report(s)
-	return summary(counts)
+	return applying(s, function()
+		-- after changes of its own, the tree must have them
+		local ok, status, body = pcall(request, s, "GET", if #s.written > 0 then "/tree?fresh=1" else "/tree")
+		if not ok then
+			return nil, "offline"
+		end
+		if status == 404 then
+			return nil, "unknown place"
+		end
+		if status == 503 then
+			return nil, "offline" -- the daemon is still generating the project
+		end
+		if status ~= 200 then
+			return nil, `daemon answered {status}: {body}`
+		end
+		local counts = applyFull(s, HttpService:JSONDecode(body))
+		report(s)
+		return summary(counts)
+	end)
 end
 
 -- Applies the changes since the last sync; returns their summary, "" when there were none,
 -- or nil when a full resync is needed.
 function Sync.poll(s): string?
-	local status, body = request(s, "GET", `/changes?epoch={s.epoch}&since={s.version}`)
-	if status ~= 200 then
-		error(`daemon answered {status}: {body}`)
-	end
-	if s.paused or s.stopped then
-		return "" -- resuming does a full sync
-	end
-	local data = HttpService:JSONDecode(body)
-	if data.full then
-		return nil
-	end
-	if data.version == s.version then
-		return ""
-	end
-	-- a model save in flight answers first, so the delta knows the model's new hash
-	while s.saving do
-		task.wait()
-	end
-	local counts = applying(s, applyDelta, data)
-	report(s)
-	send(s, { type = "applied", version = s.version })
-	return summary(counts)
+	return applying(s, function()
+		local status, body = request(s, "GET", `/changes?epoch={s.epoch}&since={s.version}`)
+		if status ~= 200 then
+			error(`daemon answered {status}: {body}`)
+		end
+		if s.paused or s.stopped then
+			return "" -- resuming does a full sync
+		end
+		local data = HttpService:JSONDecode(body)
+		if data.full then
+			return nil
+		end
+		if data.version == s.version then
+			return ""
+		end
+		local counts = applyDelta(s, data)
+		report(s)
+		send(s, { type = "applied", version = s.version })
+		return summary(counts)
+	end)
 end
 
 function Sync.setPaused(s, paused: boolean)
@@ -1593,6 +2246,12 @@ local function cycle(s)
 			detail = { seconds = os.clock() - started, result = line, lastDisconnect = s.lastDisconnect },
 		})
 		s.lastDisconnect = nil
+		if next(s.dirtyModels) or s.structureAt then
+			task.spawn(saveModels, s) -- edited while the daemon was away
+		end
+		if #s.autosave > 0 then
+			task.spawn(readContents, s)
+		end
 		return
 	end
 	waitForRing(s)
