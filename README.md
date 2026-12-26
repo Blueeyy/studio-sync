@@ -1,5 +1,7 @@
 # studio-sync
 
+> A fork of [Unsquared/studio-sync](https://github.com/Unsquared/studio-sync). On top of it: folders that save by themselves in a private copy (`autosave`), and copies that always connect. Its versions start at 3.3.100.
+
 Keeps Roblox Studio and your files in sync, so coding agents can work in a Roblox game from its repo. It replaces `rojo serve` and `rojo build`, and uses the same file layout (`default.project.json`), but you don't need Rojo.
 
 - **Code goes from files to Studio** in under a second.
@@ -14,7 +16,7 @@ If you're an agent, read [`skill/SKILL.md`](skill/SKILL.md). `studio-sync instal
 Once on each machine, with [rokit](https://github.com/rojo-rbx/rokit):
 
 ```bash
-rokit add --global Unsquared/studio-sync
+rokit add --global Blueeyy/studio-sync
 studio-sync install
 ```
 

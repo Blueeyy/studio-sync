@@ -294,7 +294,7 @@ pub fn install() -> Res<Vec<String>> {
 	let linked = link_command()?;
 	lines.extend(linked.clone());
 	if linked.is_none() && !on_path("studio-sync") {
-		lines.push("the `studio-sync` command is not on PATH yet: `rokit add --global Unsquared/studio-sync`".into());
+		lines.push("the `studio-sync` command is not on PATH yet: `rokit add --global Blueeyy/studio-sync`".into());
 	}
 	Ok(lines)
 }
@@ -310,7 +310,7 @@ pub fn update() -> Res<Vec<String>> {
 	} else if in_checkout {
 		("cargo", &["install", "--path", ".", "--locked"])
 	} else {
-		("cargo", &["install", "--git", "https://github.com/Unsquared/studio-sync", "--locked"])
+		("cargo", &["install", "--git", "https://github.com/Blueeyy/studio-sync", "--locked"])
 	};
 	let mut lines = vec![format!("{program} {}", args.join(" "))];
 	let run = |command: &mut Command, what: &str| -> Res<()> {

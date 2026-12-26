@@ -1,5 +1,5 @@
 # On a version tag (v3.0.0): build the binary for each platform and attach it to a GitHub
-# release, named the way rokit finds it (`rokit add --global Unsquared/studio-sync`).
+# release, named the way rokit finds it (`rokit add --global Blueeyy/studio-sync`).
 name: release
 
 on:
