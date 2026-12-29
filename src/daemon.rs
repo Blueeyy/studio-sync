@@ -212,13 +212,19 @@ impl Daemon {
 	}
 
 	fn by_place(&self, raw: Option<&str>, session: Option<&str>) -> Result<Arc<Project>, Reject> {
-		let projects = self.projects();
 		if let Some(session) = session {
-			let dir = lock(&self.sessions).get(session).map(|s| s.dir.clone());
-			return dir
-				.and_then(|dir| projects.into_iter().find(|p| p.dir == dir))
+			let find = || {
+				let dir = lock(&self.sessions).get(session).map(|s| s.dir.clone())?;
+				self.projects().into_iter().find(|p| p.dir == dir)
+			};
+			return find()
+				.or_else(|| {
+					self.refresh_registry();
+					find()
+				})
 				.ok_or_else(|| reject(404, format!("no project for copy {session} (studio-sync status)")));
 		}
+		let projects = self.projects();
 		let place_id = raw.and_then(|r| r.parse::<u64>().ok()).filter(|id| *id != 0);
 		let Some(place_id) = place_id else {
 			return Err(reject(404, "no placeId (publish the place: a local file has place id 0)"));
@@ -246,8 +252,16 @@ impl Daemon {
 	fn by_dir(&self, raw: Option<&str>) -> Result<Arc<Project>, Reject> {
 		let not_found = || reject(404, format!("no registered project contains {}", raw.unwrap_or("undefined")));
 		let dir = std::path::absolute(raw.ok_or_else(not_found)?).map_err(|_| not_found())?;
-		let projects = self.projects();
-		dir.ancestors().find_map(|d| projects.iter().find(|p| p.dir == d).cloned()).ok_or_else(not_found)
+		let find = || {
+			let projects = self.projects();
+			dir.ancestors().find_map(|d| projects.iter().find(|p| p.dir == d).cloned())
+		};
+		find()
+			.or_else(|| {
+				self.refresh_registry();
+				find()
+			})
+			.ok_or_else(not_found)
 	}
 
 	fn status(&self) -> Value {
@@ -780,7 +794,8 @@ async fn respond(daemon: Arc<Daemon>, req: Request<Incoming>) -> Result<Response
 	}))
 }
 
-// projects.json changes reach the daemon as file events.
+// projects.json changes reach the daemon as file events. On a busy machine these can be minutes
+// late, so a copy or checkout that the daemon doesn't know also makes it read the file (by_place, by_dir).
 fn watch_registry(daemon: Arc<Daemon>) -> notify::Result<notify::RecommendedWatcher> {
 	let file = projects_file();
 	let dir = crate::paths::real(&STATE_DIR).unwrap_or_else(|_| STATE_DIR.clone());

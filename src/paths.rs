@@ -45,6 +45,11 @@ pub fn copies_dir() -> PathBuf {
 	STATE_DIR.join("copies")
 }
 
+// Held while a copy's Studio starts (open.rs)
+pub fn start_lock() -> PathBuf {
+	STATE_DIR.join("start.lock")
+}
+
 pub fn log_file() -> PathBuf {
 	if env::var_os("STUDIO_SYNC_HOME").is_some() || cfg!(windows) {
 		STATE_DIR.join("daemon.log")

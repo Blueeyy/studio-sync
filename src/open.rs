@@ -1,18 +1,19 @@
 // Opening Studio for an agent: the project's dev place (`open`), or a private
 // local copy built from this checkout (`open --copy`) that syncs back to it.
+// A copy runs headless (no window) unless `--window` asks for one.
 // A copy is a .rbxl with a session id in a Workspace attribute; the plugin
 // sends it, and the daemon maps it to the checkout that made the copy.
 
 use crate::client;
 use crate::config::Config;
-use crate::paths::{backup_root, copies_dir, home, local_app_data};
+use crate::paths::{backup_root, copies_dir, home, local_app_data, start_lock};
 use crate::registry::{Registry, Session};
 use crate::snapshot::{BuildOptions, build, run};
 use crate::util::{Error, Res, copy, iso_now, mkdirs, now_ms, random_hex, remove, stamp};
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -20,19 +21,46 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 const OPEN_LIMIT: Duration = Duration::from_secs(180);
 const COPY_GRACE_MS: u64 = 5 * 60 * 1000;
 
+fn mac_studio() -> Res<PathBuf> {
+	[PathBuf::from("/Applications"), home().join("Applications")]
+		.into_iter()
+		.map(|d| d.join("RobloxStudio.app"))
+		.find(|a| a.exists())
+		.ok_or_else(|| Error("RobloxStudio.app is not in /Applications or ~/Applications".into()))
+}
+
+// Studio with no window. It is started directly, not through `open` or `start`, so that a Studio
+// that can't run headless shows as an exited process.
+fn launch_headless(file: &Path) -> Res<Child> {
+	let studio = if cfg!(target_os = "macos") {
+		mac_studio()?.join("Contents").join("MacOS").join("RobloxStudio")
+	} else if cfg!(windows) {
+		installed_windows_studio()?
+	} else {
+		crate::bail!("opening Studio is supported on macOS and Windows");
+	};
+	let mut command = Command::new(studio);
+	// without the task, Studio starts and never opens the file
+	command.args(["-task", "EditFile", "-localPlaceFile"]).arg(file).arg("--headless");
+	detach(&mut command);
+	command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+	command.spawn().map_err(|e| Error(format!("launch Studio: {e}")))
+}
+
+// Studio outlives the terminal or agent shell that ran `open`.
+#[cfg(unix)]
+fn detach(command: &mut Command) {
+	std::os::unix::process::CommandExt::process_group(command, 0);
+}
+
 // In the background: Studio doesn't take focus from whatever the user is doing.
 fn launch(target: &str, is_file: bool) -> Res<()> {
 	let mut command = if cfg!(target_os = "macos") {
 		// -n: a new Studio even when one is running; a file given to `open -a` alone lands on the start page
-		let app = [PathBuf::from("/Applications"), home().join("Applications")]
-			.into_iter()
-			.map(|d| d.join("RobloxStudio.app"))
-			.find(|a| a.exists());
 		let mut command = Command::new("open");
 		if is_file {
 			// by name, `open -a RobloxStudio` doesn't start a second Studio
-			let app = app.ok_or("RobloxStudio.app is not in /Applications or ~/Applications")?;
-			command.args(["-g", "-n", "-a"]).arg(app).args(["--args", "-task", "EditFile", "-localPlaceFile", target]);
+			command.args(["-g", "-n", "-a"]).arg(mac_studio()?).args(["--args", "-task", "EditFile", "-localPlaceFile", target]);
 		} else {
 			command.args(["-g", target]);
 		}
@@ -53,12 +81,20 @@ fn launch(target: &str, is_file: bool) -> Res<()> {
 fn windows_launch(target: &str, is_file: bool) -> Res<Command> {
 	use std::os::windows::process::CommandExt;
 	let line = if is_file {
-		let exe = windows_studio()
-			.ok_or("RobloxStudioBeta.exe not found under %LOCALAPPDATA%\\Roblox\\Versions (open Studio once to install it)")?;
+		let exe = installed_windows_studio()?;
 		format!("\"{}\" -task EditFile -localPlaceFile \"{target}\"", exe.display())
 	} else {
 		format!("\"{target}\"")
 	};
+	let mut command = Command::new("cmd");
+	command.raw_arg(format!("/c start \"\" /min {line}"));
+	detach(&mut command);
+	Ok(command)
+}
+
+#[cfg(windows)]
+fn detach(command: &mut Command) {
+	use std::os::windows::process::CommandExt;
 	// Off the caller's console and process group: attached, Studio dies with the terminal
 	// (or agent shell) that ran `open`, a second after it connects.
 	const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -81,9 +117,7 @@ fn windows_launch(target: &str, is_file: bool) -> Res<Command> {
 			}
 		}
 	}
-	let mut command = Command::new("cmd");
-	command.raw_arg(format!("/c start \"\" /min {line}")).creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-	Ok(command)
+	command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
 }
 
 #[cfg(not(windows))]
@@ -104,8 +138,19 @@ fn windows_studio() -> Option<PathBuf> {
 		.map(|(_, exe)| exe)
 }
 
+fn installed_windows_studio() -> Res<PathBuf> {
+	windows_studio().ok_or_else(|| {
+		Error("RobloxStudioBeta.exe not found under %LOCALAPPDATA%\\Roblox\\Versions (open Studio once to install it)".into())
+	})
+}
+
 // Waits until a Studio matching `matches` is connected to the project at `dir` and has applied its version.
 fn wait_connected(dir: &Path, matches: impl Fn(&Value) -> bool, timeout: Duration) -> Res<String> {
+	wait_connected_while(dir, matches, timeout, || true)
+}
+
+// The same, for as long as `running` says that the Studio is there.
+fn wait_connected_while(dir: &Path, matches: impl Fn(&Value) -> bool, timeout: Duration, mut running: impl FnMut() -> bool) -> Res<String> {
 	let deadline = Instant::now() + timeout;
 	loop {
 		let status = client::status()?;
@@ -120,6 +165,9 @@ fn wait_connected(dir: &Path, matches: impl Fn(&Value) -> bool, timeout: Duratio
 			} else {
 				format!("connected with errors:\n  {}", errors.join("\n  "))
 			});
+		}
+		if !running() {
+			crate::bail!("Studio closed before it connected");
 		}
 		if Instant::now() > deadline {
 			crate::bail!(
@@ -185,7 +233,7 @@ fn build_with_command(dir: &Path, copy: &crate::config::Copy, file: &Path) -> Re
 	Ok(vec![format!("built {} with {shown}", copy.output)])
 }
 
-pub fn open_copy(dir: &Path, config: &Config, code_only: bool) -> Res<Vec<String>> {
+pub fn open_copy(dir: &Path, config: &Config, code_only: bool, window: bool) -> Res<Vec<String>> {
 	let cleaned = clean_closed()?;
 	let session = random_hex(4);
 	mkdirs(&copies_dir())?;
@@ -201,8 +249,28 @@ pub fn open_copy(dir: &Path, config: &Config, code_only: bool) -> Res<Vec<String
 	registry.add(dir);
 	registry.sessions.insert(session.clone(), Session { dir: dir.to_path_buf(), file: file.clone(), created_at: iso_now(), built_at });
 	registry.write()?;
-	launch(&file.to_string_lossy(), true)?;
-	let state = wait_connected(dir, |c| c["session"] == session.as_str(), OPEN_LIMIT)?;
+	let is_copy = |c: &Value| c["session"] == session.as_str();
+	// One Studio starts at a time. Each renews the Roblox sign-in as it starts, with a token for one
+	// use: two that send the same one end the sign-in of this computer.
+	let turn = File::create(start_lock()).and_then(|f| f.lock().map(|()| f)).map_err(|e| Error(format!("wait to start Studio: {e}")))?;
+	let in_window = || launch(&file.to_string_lossy(), true).and_then(|()| wait_connected(dir, is_copy, OPEN_LIMIT));
+	let state = if window {
+		in_window()?
+	} else {
+		let mut studio = launch_headless(&file)?;
+		let headless = wait_connected_while(dir, is_copy, OPEN_LIMIT, || matches!(studio.try_wait(), Ok(None)));
+		match headless {
+			Ok(state) => format!("headless, {state}"),
+			Err(_) if !matches!(studio.try_wait(), Ok(None)) => {
+				lines.push(
+					"Studio did not start headless here (is it signed in, and in Roblox's headless early access?): opened a window".into(),
+				);
+				in_window()?
+			}
+			Err(e) => crate::bail!("{e}\nTo open it in a window: studio-sync close {session}, then studio-sync open --copy --window"),
+		}
+	};
+	drop(turn);
 	let file_name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 	lines.push(format!("opened copy {session} ({file_name}): {state}"));
 	lines.push("Studio edits in this copy sync to this checkout only".into());

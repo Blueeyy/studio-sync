@@ -73,9 +73,11 @@ fn help(command: &str) -> Option<&'static str> {
 			"open [placeId] [--force]
   Opens the dev place (or placeId) in Studio, makes this checkout the one that syncs it, and waits for the sync.
   If a Studio on it syncs with another checkout, it refuses. --force switches that Studio to this checkout's code.
-open --copy [--code-only]
-  Builds a private local copy of the place from this checkout and opens it. It syncs with this checkout only.
+open --copy [--code-only] [--window]
+  Builds a private local copy of the place from this checkout and opens it headless (no window).
+  It syncs with this checkout only.
   --code-only: faster, without the snapshot.
+  --window: in a Studio window, for a person to look at or build in.
 "
 		}
 		"close" => {
@@ -533,7 +535,8 @@ fn open_command(args: &[String]) {
 	let (dir, config) = project_here();
 	client::status().or_fail(); // fails clearly when the daemon is down
 	let lines = if args.iter().any(|a| a == "--copy") {
-		open::open_copy(&dir, &config, args.iter().any(|a| a == "--code-only"))
+		let has = |flag: &str| args.iter().any(|a| a == flag);
+		open::open_copy(&dir, &config, has("--code-only"), has("--window"))
 	} else {
 		let place_id = args
 			.iter()
@@ -644,7 +647,7 @@ fn known_flags(command: &str) -> Option<&'static [&'static str]> {
 		"wait" => &["--timeout", "--full"],
 		"pull" | "snapshot" => &["--from"],
 		"build" => &["-o"],
-		"open" => &["--copy", "--code-only", "--force"],
+		"open" => &["--copy", "--code-only", "--window", "--force"],
 		"changes" => &["--since", "--rev", "-n", "--raw"],
 		_ => return None,
 	})

@@ -63,11 +63,14 @@ A plugin can't read some service settings (`Lighting.Technology`, `Workspace.Sig
 ## Your own Studio: copies
 
 ```bash
-studio-sync open --copy              # build from this checkout (or with the project's `copy` command), open in a new Studio (background), wait until synced. It leaves model files as they are.
+studio-sync open --copy              # build from this checkout (or with the project's `copy` command), open in a new headless Studio (no window), wait until synced. It leaves model files as they are.
+studio-sync open --copy --window     # the same in a Studio window: for a person to look at or build in
 studio-sync open --copy --code-only  # faster, no snapshot: code only
 studio-sync close                    # done: closes this checkout's copy, no save (snapshot first if it has non-code changes). A copy you closed by hand goes to backups by itself.
 studio-sync open                     # the project's published dev place instead
 ```
+
+A headless copy does what a windowed one does through the Studio MCP: Play, `execute_luau`, input, `screen_capture`, the phone emulator, live sync. Use `--window` when a person takes part, and for what headless lacks: `HttpService:GetSecret`, purchase prompts, teleports, undo, and a last look at lighting (headless draws it slightly differently). Headless is a Roblox early access program: a Studio that can't run it opens in a window, and `open` says so.
 
 A copy syncs with the checkout that made it, and with nothing else. Agents in different worktrees do not touch the dev place of anyone.
 

@@ -34,8 +34,8 @@ local HttpService = game:GetService("HttpService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local SerializationService = game:GetService("SerializationService")
 
-local PLUGIN_VERSION = "3.2.1"
-local PLAY_NAME_SECONDS = 30
+local PLUGIN_VERSION = "3.3.0"
+local NAME_SECONDS = 30
 local DEFAULT_URL = "http://localhost:34999"
 local RETRY_OFFLINE = 3
 local RETRY_UNKNOWN = 6
@@ -79,6 +79,21 @@ end
 
 local function copySession(placeName: string): string?
 	return string.match(placeName, "%-copy%-(%x+)%.rbxl$")
+end
+
+-- A place has its name a moment after plugins start, in Play and in headless Studio. Waits for it.
+local function awaitCopySession(options: { [string]: any }): string?
+	if options.session or (options.placeId or game.PlaceId) ~= 0 then
+		return options.session
+	end
+	local placeName = options.placeName or function()
+		return game.Name
+	end
+	local deadline = os.clock() + NAME_SECONDS
+	while not copySession(placeName()) and os.clock() < deadline do
+		task.wait(0.1)
+	end
+	return copySession(placeName())
 end
 
 function Sync.new(options: { [string]: any })
@@ -1640,7 +1655,10 @@ end
 
 function Sync.start(options)
 	local s = Sync.new(options)
-	task.spawn(Sync.run, s)
+	task.spawn(function()
+		s.session = awaitCopySession(options)
+		Sync.run(s)
+	end)
 	return s
 end
 
@@ -1648,20 +1666,7 @@ end
 -- started before the current version. Quiet if it can't: Play must work without the daemon.
 function Sync.announcePlay(options: { [string]: any }?): any
 	local options = table.clone(options or {})
-	-- A copy's Play client gets the place's name a moment after plugins start.
-	local placeName = options.placeName or function()
-		return game.Name
-	end
-	local deadline = os.clock() + PLAY_NAME_SECONDS
-	while
-		not options.session
-		and (options.placeId or game.PlaceId) == 0
-		and not copySession(placeName())
-		and os.clock() < deadline
-	do
-		task.wait(0.25)
-	end
-	options.session = options.session or copySession(placeName())
+	options.session = awaitCopySession(options)
 	local s = Sync.new(options)
 	local ok, socket = pcall(function()
 		return HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket, { Url = socketUrl(s, "/play") })

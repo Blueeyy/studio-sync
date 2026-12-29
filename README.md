@@ -18,7 +18,7 @@ rokit add --global Unsquared/studio-sync
 studio-sync install
 ```
 
-`install` sets up the Studio plugin, the agent skill and a background daemon that serves all your projects. When Studio asks to allow HTTP for "Studio Sync", allow it. Don't connect the Rojo plugin to a synced place.
+`install` sets up the Studio plugin, the agent skill and a background daemon that serves all your projects. When Studio asks to allow HTTP for "Studio Sync", allow it: a headless copy can't ask. Don't connect the Rojo plugin to a synced place.
 
 To update, run `studio-sync install --update`, then restart Studio. This restarts the daemon, so it refuses while a Studio is connected. `--force` goes ahead, and each Studio does a full sync.
 
@@ -46,7 +46,7 @@ Use a dev place, never the live place.
 
 ## Daily use
 
-1. Open the place with `studio-sync open`, or a private copy with `studio-sync open --copy`.
+1. Open the place with `studio-sync open`, or a private copy with `studio-sync open --copy`. A copy runs headless, for an agent to drive through the Studio MCP; add `--window` to see it yourself.
 2. Edit your files.
 3. Run `studio-sync wait` before you test. It returns once Studio has your changes, or tells you what's wrong.
 4. Run `studio-sync close` when you're done with a copy.
@@ -58,7 +58,7 @@ Use a dev place, never the live place.
 | `wait` | Applies file edits to Studio, saves its model edits, and checks what Studio holds. Exit code: 0 in sync, 2 no Studio, 3 errors or differences, 4 timeout |
 | `status` | Shows connected Studios, copies and errors |
 | `changes [file]` | Shows what happened that git doesn't, in a few short lines. For an `.rbxm`, also what differs from git's version |
-| `open [--copy]` | Opens the dev place and makes this checkout the one that syncs it, or opens a private copy |
+| `open [--copy]` | Opens the dev place and makes this checkout the one that syncs it, or opens a private copy: headless, or in a window with `--window` |
 | `close` | Closes this checkout's copies |
 | `pull <path> [file]` | Saves a Studio instance as `.rbxm` |
 | `snapshot` | Saves the whole open place, except code, to `place/` |

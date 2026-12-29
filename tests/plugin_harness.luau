@@ -513,6 +513,24 @@ scenario("big project", function(daemon, _, start)
 	)
 end)
 
+-- In headless Studio, plugins start before the place has its name
+scenario("late name", function(_, Sync)
+	local asks = 0
+	local s = Sync.start({
+		base = "http://fake",
+		placeId = 0,
+		placeName = function()
+			asks += 1
+			return if asks < 3 then "Game" else "x-copy-abc123.rbxl"
+		end,
+	})
+	local found = untilTrue(function()
+		return s.session == "abc123"
+	end)
+	check("late name: the copy finds its session", found, s.session)
+	Sync.stop(s)
+end)
+
 -- A Play holds a socket of its own, and says nothing on it
 scenario("play", function(daemon, Sync)
 	local socket = Sync.announcePlay({ base = "http://fake", placeId = 1, session = "abc123" })
