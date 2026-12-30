@@ -31,7 +31,9 @@ jobs:
         run: |
           version=$(sed -n 's/^rojo = "rojo-rbx\/rojo@\(.*\)"/\1/p' rokit.toml)
           curl -sSfL -o rojo.zip "https://github.com/rojo-rbx/rojo/releases/download/v$version/rojo-$version-${{ matrix.rojo }}.zip"
-          mkdir -p "$RUNNER_TEMP/rojo" && unzip -q rojo.zip -d "$RUNNER_TEMP/rojo"
+          mkdir -p "$RUNNER_TEMP/rojo"
+          # the Windows runner has no unzip
+          if command -v unzip; then unzip -q rojo.zip -d "$RUNNER_TEMP/rojo"; else 7z x -y -o"$RUNNER_TEMP/rojo" rojo.zip; fi
           echo "$RUNNER_TEMP/rojo" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
